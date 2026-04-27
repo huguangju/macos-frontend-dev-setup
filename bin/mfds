@@ -550,7 +550,7 @@ mfds ${MFDS_VERSION}
   mfds doctor         检查基础依赖（xcode/brew 等）
   mfds self-test      运行只读自检（help/doctor/audit/默认模块 dry-run）
   mfds export-config  导出单文件迁移配置（JSON）
-  mfds clean-config   生成净化建议报告，并确认后输出 cleaned.json
+  mfds clean-config   生成净化建议报告 + proposed 配置（Task 2：暂不生成 cleaned.json）
   mfds apply-config   导入配置并复刻环境（支持 --dry-run）
   mfds help           显示帮助
 
@@ -565,7 +565,7 @@ apply-config 参数：
 clean-config 参数：
   --file <path>               （必填）输入 raw 配置 JSON（schema_version=1）
   --out <base>                输出基名（默认：与输入同目录同基名）
-  --yes                       跳过交互确认，直接生成 cleaned.json
+  --yes                       （当前版本忽略；cleaned.json 将在后续步骤生成）
   --formulae-mode leaves|keep formulae 净化策略（默认 leaves）
 EOF
 }
@@ -573,8 +573,17 @@ EOF
 cmd_help() { usage; }
 
 cmd_clean_config() {
-  # 对 export-config 生成的 raw JSON 做分析，输出“可解释的净化建议报告”，并在确认后生成 cleaned.json
-  # Task 1：仅实现命令入口 + 参数解析 + 基础校验（不做任何实际净化逻辑）
+  # 对 export-config 生成的 raw JSON 做分析，输出“可解释的净化建议报告”
+  # Task 2：
+  # - 生成 <base>.clean-report.md
+  # - 生成 <base>.clean-proposed.json（稳定 JSON）
+  # - 不生成 cleaned.json（--yes 也会被忽略）
+  #
+  # 净化规则（通用）：
+  # - brew casks：移除 docker-desktop；若同时存在 qlvideo 与 quicklook-video，则保留 qlvideo（移除 quicklook-video）
+  # - VS Code extensions：将 AI 类扩展（copilot*、anthropic.claude-code）移到 optional
+  # - brew formulae：--formulae-mode leaves 时，若本机存在 brew，则使用 brew leaves；否则保留原列表并在报告中注明
+  # - proposed 配置除上述字段外，其余字段保持不变
   local file="" out="" yes="false" formulae_mode="leaves"
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -593,9 +602,274 @@ cmd_clean_config() {
     *) die "--formulae-mode 仅支持 leaves|keep" ;;
   esac
 
-  # 预留参数：out/yes 在 Task 2+ 才会使用；此处只确保解析无误
-  echo "mfds clean-config：尚未实现" >&2
-  return 1
+  # ==========
+  # 解析配置（schema_version=1；稳定格式；不依赖 jq）
+  # ==========
+  local schema_v
+  schema_v="$(config_schema_version "${file}")"
+  [[ "${schema_v}" == "1" ]] || die "clean-config：仅支持 schema_version=1（当前：${schema_v:-空}）"
+
+  # 输出基名
+  local base
+  if [[ -n "${out}" ]]; then
+    base="${out}"
+  else
+    base="${file}"
+  fi
+  case "${base}" in
+    *.json) base="${base%.json}" ;;
+  esac
+  local out_report="${base}.clean-report.md"
+  local out_proposed="${base}.clean-proposed.json"
+
+  # 尽量确保 brew 可用（即使用户未手动把 brew 加到 PATH）
+  if is_darwin; then
+    load_brew_shellenv >/dev/null 2>&1 || true
+  fi
+
+  # ==========
+  # 读取原始字段（尽量保持“除净化字段外不变”）
+  # ==========
+  local meta_generated_at meta_hostname meta_os meta_mfds_version
+  meta_generated_at="$(config_read_string "${file}" "generated_at")"
+  meta_hostname="$(config_read_string "${file}" "hostname")"
+  meta_os="$(config_read_string "${file}" "os")"
+  meta_mfds_version="$(config_read_string "${file}" "mfds_version")"
+
+  local node_pref node_allow_nvm pnpm_enable_corepack
+  node_pref="$(config_read_string "${file}" "preferred_manager")"
+  [[ -n "${node_pref}" ]] || node_pref="fnm"
+  node_allow_nvm="$(config_read_bool "${file}" "allow_nvm")"
+  [[ -n "${node_allow_nvm}" ]] || node_allow_nvm="true"
+  pnpm_enable_corepack="$(config_read_bool "${file}" "enable_corepack")"
+  [[ -n "${pnpm_enable_corepack}" ]] || pnpm_enable_corepack="true"
+
+  local apps_enabled
+  apps_enabled="$(config_read_bool "${file}" "enabled")"
+  [[ -n "${apps_enabled}" ]] || apps_enabled="false"
+
+  local brew_taps=() brew_formulae=() brew_casks=()
+  local vscode_reco=() vscode_opt=()
+  local apps_items=()
+
+  local _line
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_taps+=("${_line}"); done <<< "$(config_read_array "${file}" "taps")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_formulae+=("${_line}"); done <<< "$(config_read_array "${file}" "formulae")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_casks+=("${_line}"); done <<< "$(config_read_array "${file}" "casks")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_reco+=("${_line}"); done <<< "$(config_read_array "${file}" "recommended")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_opt+=("${_line}"); done <<< "$(config_read_array "${file}" "optional")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; apps_items+=("${_line}"); done <<< "$(config_read_array "${file}" "items")"
+
+  # ==========
+  # 计算 proposed（仅修改净化字段）
+  # ==========
+  # brew formulae
+  local proposed_formulae_lines="" formulae_note=""
+  local formulae_from_brew="false"
+  if [[ "${formulae_mode}" == "keep" ]]; then
+    proposed_formulae_lines="$(printf '%s\n' "${brew_formulae[@]}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+    formulae_note="formulae-mode=keep：保持原有 formulae 列表不变。"
+  else
+    if ensure_cmd brew; then
+      local leaves
+      leaves="$(brew leaves 2>/dev/null || true)"
+      proposed_formulae_lines="$(printf '%s\n' "${leaves}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+      formulae_from_brew="true"
+      formulae_note="formulae-mode=leaves：检测到 brew，使用 brew leaves 作为 proposed formulae。"
+    else
+      proposed_formulae_lines="$(printf '%s\n' "${brew_formulae[@]}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+      formulae_note="formulae-mode=leaves：未检测到 brew（或 brew 不可用），保留原有 formulae 列表不变。"
+    fi
+  fi
+
+  # brew casks
+  local proposed_casks_lines=""
+  local casks_removed=()
+  local has_qlvideo="false" has_quicklook_video="false"
+  local c
+  for c in "${brew_casks[@]}"; do
+    [[ "${c}" == "qlvideo" ]] && has_qlvideo="true"
+    [[ "${c}" == "quicklook-video" ]] && has_quicklook_video="true"
+  done
+  local casks_tmp=""
+  for c in "${brew_casks[@]}"; do
+    [[ -z "${c}" ]] && continue
+    if [[ "${c}" == "docker-desktop" ]]; then
+      casks_removed+=("docker-desktop")
+      continue
+    fi
+    if [[ "${has_qlvideo}" == "true" && "${has_quicklook_video}" == "true" && "${c}" == "quicklook-video" ]]; then
+      casks_removed+=("quicklook-video")
+      continue
+    fi
+    casks_tmp+="${c}"$'\n'
+  done
+  proposed_casks_lines="$(printf '%s' "${casks_tmp}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+
+  # vscode extensions：recommended -> optional（AI 类）
+  local proposed_vscode_reco_lines="" proposed_vscode_opt_lines=""
+  local moved_ai_exts=()
+  local ext
+  for ext in "${vscode_reco[@]}"; do
+    [[ -z "${ext}" ]] && continue
+    if is_ai_vscode_extension "${ext}"; then
+      moved_ai_exts+=("${ext}")
+      proposed_vscode_opt_lines+="${ext}"$'\n'
+    else
+      proposed_vscode_reco_lines+="${ext}"$'\n'
+    fi
+  done
+  for ext in "${vscode_opt[@]}"; do
+    [[ -z "${ext}" ]] && continue
+    proposed_vscode_opt_lines+="${ext}"$'\n'
+  done
+  # 去重排序，保证稳定输出
+  proposed_vscode_reco_lines="$(printf '%s' "${proposed_vscode_reco_lines}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  proposed_vscode_opt_lines="$(printf '%s' "${proposed_vscode_opt_lines}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+
+  local taps_lines casks_removed_lines moved_ai_lines
+  taps_lines="$(printf '%s\n' "${brew_taps[@]}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  casks_removed_lines="$(printf '%s\n' "${casks_removed[@]}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  moved_ai_lines="$(printf '%s\n' "${moved_ai_exts[@]}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+
+  # ==========
+  # 写 proposed JSON（稳定格式）
+  # ==========
+  clean_config_write_json() {
+    # $1: output path
+    # $2: taps_lines
+    # $3: formulae_lines
+    # $4: casks_lines
+    # $5: vscode_recommended_lines
+    # $6: vscode_optional_lines
+    local out_path="$1"
+    local _taps="$2"
+    local _formulae="$3"
+    local _casks="$4"
+    local _v_reco="$5"
+    local _v_opt="$6"
+
+    local tmp
+    tmp="$(mktemp "${out_path}".tmp.XXXXXX)"
+
+    {
+      printf '{\n'
+      printf '  "schema_version": 1,\n'
+      printf '  "meta": {\n'
+      printf '    "generated_at": "%s",\n' "$(json_escape "${meta_generated_at}")"
+      printf '    "hostname": "%s",\n' "$(json_escape "${meta_hostname}")"
+      printf '    "os": "%s",\n' "$(json_escape "${meta_os}")"
+      printf '    "mfds_version": "%s"\n' "$(json_escape "${meta_mfds_version}")"
+      printf '  },\n'
+
+      printf '  "brew": {\n'
+      printf '    "taps": '
+      printf '%s\n' "${_taps}" | json_array_multiline 4
+      printf ',\n'
+      printf '    "formulae": '
+      printf '%s\n' "${_formulae}" | json_array_multiline 4
+      printf ',\n'
+      printf '    "casks": '
+      printf '%s\n' "${_casks}" | json_array_multiline 4
+      printf '\n'
+      printf '  },\n'
+
+      printf '  "node": {\n'
+      printf '    "preferred_manager": "%s",\n' "$(json_escape "${node_pref}")"
+      printf '    "allow_nvm": %s,\n' "${node_allow_nvm}"
+      printf '    "pnpm": { "enable_corepack": %s }\n' "${pnpm_enable_corepack}"
+      printf '  },\n'
+
+      printf '  "vscode": {\n'
+      printf '    "extensions": {\n'
+      printf '      "recommended": '
+      printf '%s\n' "${_v_reco}" | json_array_multiline 6
+      printf ',\n'
+      printf '      "optional": '
+      printf '%s\n' "${_v_opt}" | json_array_multiline 6
+      printf '\n'
+      printf '    }\n'
+      printf '  },\n'
+
+      printf '  "applications": {\n'
+      printf '    "enabled": %s,\n' "${apps_enabled}"
+      printf '    "items": '
+      printf '%s\n' "$(printf '%s\n' "${apps_items[@]}" | sed '/^$/d' | LC_ALL=C sort -u || true)" | json_array_multiline 4
+      printf '\n'
+      printf '  }\n'
+      printf '}\n'
+    } > "${tmp}"
+
+    mv -f "${tmp}" "${out_path}"
+  }
+
+  mkdir -p "$(dirname "${out_proposed}")"
+  clean_config_write_json "${out_proposed}" "${taps_lines}" "${proposed_formulae_lines}" "${proposed_casks_lines}" "${proposed_vscode_reco_lines}" "${proposed_vscode_opt_lines}"
+
+  # ==========
+  # 写报告（Markdown）
+  # ==========
+  mkdir -p "$(dirname "${out_report}")"
+  local now_utc
+  now_utc="$(date -u +%FT%TZ)"
+  {
+    printf '# mfds clean-config 报告（Task 2）\n\n'
+    printf -- '- 生成时间（UTC）：%s\n' "${now_utc}"
+    printf -- '- 输入配置：`%s`\n' "${file}"
+    printf -- '- 输出报告：`%s`\n' "${out_report}"
+    printf -- '- 输出 proposed 配置：`%s`\n\n' "${out_proposed}"
+
+    if [[ "${yes}" == "true" ]]; then
+      printf '> 注意：你传入了 `--yes`，但当前版本会忽略该参数；`cleaned.json` 将在下一步（后续 Task）生成。\n\n'
+    else
+      printf '> 注意：当前版本不会生成 `cleaned.json`；`cleaned.json` 将在下一步（后续 Task）生成。\n\n'
+    fi
+
+    printf '## 变更摘要\n\n'
+    printf '### brew casks\n\n'
+    printf -- '- 输入数量：%s\n' "${#brew_casks[@]}"
+    printf -- '- proposed 数量：%s\n' "$(printf '%s\n' "${proposed_casks_lines}" | sed '/^$/d' | wc -l | tr -d ' ' || true)"
+    if [[ -n "${casks_removed_lines}" ]]; then
+      printf '\n移除项：\n\n'
+      printf '```\n%s\n```\n' "${casks_removed_lines}"
+    else
+      printf '\n未移除任何 cask。\n'
+    fi
+
+    printf '\n### brew formulae\n\n'
+    printf -- '- 输入数量：%s\n' "${#brew_formulae[@]}"
+    printf -- '- proposed 数量：%s\n' "$(printf '%s\n' "${proposed_formulae_lines}" | sed '/^$/d' | wc -l | tr -d ' ' || true)"
+    printf '\n说明：%s\n' "${formulae_note}"
+
+    printf '\n### VS Code extensions\n\n'
+    printf -- '- 输入 recommended：%s\n' "${#vscode_reco[@]}"
+    printf -- '- 输入 optional：%s\n' "${#vscode_opt[@]}"
+    printf -- '- proposed recommended：%s\n' "$(printf '%s\n' "${proposed_vscode_reco_lines}" | sed '/^$/d' | wc -l | tr -d ' ' || true)"
+    printf -- '- proposed optional：%s\n' "$(printf '%s\n' "${proposed_vscode_opt_lines}" | sed '/^$/d' | wc -l | tr -d ' ' || true)"
+    if [[ -n "${moved_ai_lines}" ]]; then
+      printf '\n从 recommended 移到 optional 的 AI 扩展：\n\n'
+      printf '```\n%s\n```\n' "${moved_ai_lines}"
+    else
+      printf '\n没有需要从 recommended 移动到 optional 的 AI 扩展。\n'
+    fi
+
+    printf '\n## 备注\n\n'
+    printf -- '- proposed 配置除上述字段外，其他字段（meta/node/applications 等）保持与输入一致。\n'
+    if [[ "${formulae_mode}" == "leaves" && "${formulae_from_brew}" != "true" ]]; then
+      printf -- '- 由于未检测到 brew，本次 leaves 策略未能使用 brew leaves，已保留原始 formulae。\n'
+    fi
+  } > "${out_report}"
+
+  # ==========
+  # 控制台提示
+  # ==========
+  log "INFO" "✓ 已生成 clean-config 报告：${out_report}"
+  log "INFO" "✓ 已生成 proposed 配置：${out_proposed}"
+  if [[ "${yes}" == "true" ]]; then
+    log "INFO" "注意：--yes 当前版本会被忽略；cleaned.json 将在下一步生成"
+  else
+    log "INFO" "注意：当前版本不会生成 cleaned.json；cleaned.json 将在下一步生成"
+  fi
 }
 
 cmd_export_config() {
