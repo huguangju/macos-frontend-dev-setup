@@ -17,30 +17,35 @@ if [[ -f "${MFDS_ROOT_DIR}/lib/json.sh" ]]; then
   source "${MFDS_ROOT_DIR}/lib/json.sh"
 fi
 
+# 通用工具库（拆分自本脚本；保持 CLI 行为不变）
+# shellcheck disable=SC1090
+if [[ -f "${MFDS_ROOT_DIR}/lib/log.sh" ]]; then
+  source "${MFDS_ROOT_DIR}/lib/log.sh"
+else
+  echo "FATAL: missing ${MFDS_ROOT_DIR}/lib/log.sh" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+if [[ -f "${MFDS_ROOT_DIR}/lib/brew.sh" ]]; then
+  source "${MFDS_ROOT_DIR}/lib/brew.sh"
+else
+  echo "FATAL: missing ${MFDS_ROOT_DIR}/lib/brew.sh" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+if [[ -f "${MFDS_ROOT_DIR}/lib/cleaning.sh" ]]; then
+  source "${MFDS_ROOT_DIR}/lib/cleaning.sh"
+else
+  echo "FATAL: missing ${MFDS_ROOT_DIR}/lib/cleaning.sh" >&2
+  exit 1
+fi
+
 # mfds 运行时目录（日志/状态等）；不写入仓库
 MFDS_HOME="${HOME}/.mfds"
 MFDS_LOG_DIR="${MFDS_HOME}/logs"
 MFDS_STATE_FILE="${MFDS_HOME}/state.json"
 
 mkdir -p "${MFDS_LOG_DIR}"
-
-log() {
-  # 中文日志，便于用户理解；同时写入日志文件
-  local level="$1"; shift
-  local msg
-  msg=$(printf '[%s] %s\n' "${level}" "$*")
-  # tee：既输出到 stderr，也追加到当前日志文件（若尚未初始化，则写到 /dev/null）
-  printf '%s' "${msg}" | tee -a "${MFDS_CURRENT_LOG:-/dev/null}" >&2 || true
-}
-
-die() {
-  log "ERROR" "$*"
-  exit 1
-}
-
-ensure_cmd() {
-  command -v "$1" >/dev/null 2>&1
-}
 
 ensure_state_file() {
   # 状态文件：用于记录最后一次 install 的 profile/modules 以及逐模块执行结果
@@ -92,12 +97,6 @@ json_escape() {
   printf '%s' "${s}"
 }
 
-trim_ws() {
-  # 去除首尾空白（用于解析命令输出）
-  # shellcheck disable=SC2001
-  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
-}
-
 json_array_multiline() {
   # 从 stdin 读取多行文本，输出稳定 JSON array（每项一行，便于后续解析）
   # - 自动过滤空行
@@ -133,18 +132,6 @@ json_array_multiline() {
     fi
   done
   printf '\n%s]' "${arr_indent}"
-}
-
-is_ai_vscode_extension() {
-  # 将 AI 类扩展归到 optional（默认不强制安装，通常需要登录/订阅）
-  # 说明：这里用“白名单 + 轻量通配”策略，避免误伤太多扩展
-  local ext="$1"
-  case "${ext}" in
-    anthropic.claude-code) return 0 ;;
-    github.copilot|github.copilot-chat|github.copilot-labs|github.copilot-nightly) return 0 ;;
-    github.copilot-*) return 0 ;;
-    *) return 1 ;;
-  esac
 }
 
 state_detect_version() {
@@ -374,69 +361,6 @@ is_darwin() {
   [[ "$(uname -s)" == "Darwin" ]]
 }
 
-prompt() {
-  # 读取用户输入（支持默认值）
-  local msg="$1"
-  local default="${2:-}"
-  local ans=""
-
-  if [[ -n "${default}" ]]; then
-    read -r -p "${msg} [默认：${default}] " ans || true
-    if [[ -z "${ans}" ]]; then ans="${default}"; fi
-  else
-    read -r -p "${msg} " ans || true
-  fi
-  printf '%s' "${ans}"
-}
-
-load_brew_shellenv() {
-  # 根据 CPU 架构选择正确的 brew 路径，并在当前进程中加载环境变量
-  if [[ -x "/opt/homebrew/bin/brew" ]]; then
-    # Apple Silicon
-    eval "$(/opt/homebrew/bin/brew shellenv)"
-    return 0
-  fi
-  if [[ -x "/usr/local/bin/brew" ]]; then
-    # Intel
-    eval "$(/usr/local/bin/brew shellenv)"
-    return 0
-  fi
-  if ensure_cmd brew; then
-    eval "$(brew shellenv)"
-    return 0
-  fi
-  return 1
-}
-
-bootstrap_macos() {
-  # 1) Xcode Command Line Tools
-  if ensure_cmd xcode-select; then
-    if xcode-select -p >/dev/null 2>&1; then
-      log "INFO" "✓ 已检测到 Xcode Command Line Tools"
-    else
-      log "WARN" "未检测到 Xcode Command Line Tools，尝试触发安装（会弹出系统安装窗口）"
-      xcode-select --install >/dev/null 2>&1 || true
-      log "WARN" "请在系统弹窗中完成安装后，重新运行 mfds install"
-    fi
-  else
-    log "WARN" "未找到 xcode-select（这在 macOS 上不太正常），将继续尝试后续步骤"
-  fi
-
-  # 2) Homebrew
-  if ensure_cmd brew; then
-    log "INFO" "✓ Homebrew 已安装：$(command -v brew)"
-  else
-    log "INFO" "未检测到 Homebrew，开始安装（官方脚本）"
-    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  fi
-
-  # 3) 为当前脚本加载 brew 环境（避免 brew 安装后仍找不到命令）
-  if ! load_brew_shellenv; then
-    die "无法加载 Homebrew 环境（未找到 brew 可执行文件）"
-  fi
-  log "INFO" "✓ brew 可用：$(command -v brew)"
-}
-
 modules_all() {
   # 注意：macOS 自带 bash 版本较老（3.2），这里避免使用关联数组
   printf '%s\n' \
@@ -506,17 +430,6 @@ brew_bundle_module() {
 
   log "ERROR" "模块失败：${module_id}（brew bundle 退出码：$?）"
   return 1
-}
-
-ensure_brew_formula() {
-  # 确保某个 formula 已安装（幂等）
-  local name="$1"
-  if brew list --formula "${name}" >/dev/null 2>&1; then
-    log "INFO" "✓ brew ${name} 已安装"
-    return 0
-  fi
-  log "INFO" "未检测到 ${name}，开始安装：brew install ${name}"
-  brew install "${name}"
 }
 
 install_vscode_extensions_if_needed() {
@@ -647,107 +560,9 @@ cmd_clean_config() {
   # - 仅在 python3 可用时尝试解析（复用 lib/json.sh 的 json_get_*）
   # - 若规则文件缺失/解析失败，则回退到内置最小规则（保持历史行为不变）
   # ==========
-  local rules_file rules_loaded
+  local rules_file
   rules_file="${MFDS_ROOT_DIR}/modules/cleaning/rules.json"
-  rules_loaded="false"
-
-  # 内置最小规则：必须保持与历史版本一致
-  local rule_known_bad_casks=(
-    "docker-desktop"
-  )
-  local rule_dup_quicklook_prefer="qlvideo"
-  local rule_dup_quicklook_remove=(
-    "quicklook-video"
-  )
-  local rule_ai_vscode_patterns=(
-    "anthropic.claude-code"
-    "github.copilot"
-    "github.copilot-chat"
-    "github.copilot-labs"
-    "github.copilot-nightly"
-    "github.copilot-*"
-  )
-
-  clean_rules__in_array() {
-    # $1: needle, $@: haystack
-    local needle="$1"; shift || true
-    local x
-    for x in "$@"; do
-      [[ "${x}" == "${needle}" ]] && return 0
-    done
-    return 1
-  }
-
-  clean_rules__is_ai_vscode_extension() {
-    # 基于规则文件中的“shell pattern”列表判断（例如 github.copilot-*）
-    local ext="$1"
-    local pat
-    for pat in "${rule_ai_vscode_patterns[@]}"; do
-      # 注意：这里不能给 ${pat} 加引号，否则通配符会失效
-      # shellcheck disable=SC2053
-      if [[ "${ext}" == ${pat} ]]; then
-        return 0
-      fi
-    done
-    return 1
-  }
-
-  if ensure_cmd python3 && [[ -f "${rules_file}" ]]; then
-    local rules_ok="true"
-    local _tmp
-    local tmp_known_bad=()
-    local tmp_dup_prefer=""
-    local tmp_dup_remove=()
-    local tmp_ai_patterns=()
-
-    if _tmp="$(json_get_array "${rules_file}" "known_bad_casks" 2>/dev/null)"; then
-      while IFS= read -r _line; do
-        _line="$(trim_ws "${_line}")"
-        [[ -z "${_line}" ]] && continue
-        tmp_known_bad+=("${_line}")
-      done <<< "${_tmp}"
-    else
-      rules_ok="false"
-    fi
-
-    if _tmp="$(json_get_string "${rules_file}" "duplicate_cask_groups.quicklook.prefer" 2>/dev/null)"; then
-      _tmp="$(trim_ws "${_tmp}")"
-      [[ -n "${_tmp}" ]] || rules_ok="false"
-      tmp_dup_prefer="${_tmp}"
-    else
-      rules_ok="false"
-    fi
-
-    if _tmp="$(json_get_array "${rules_file}" "duplicate_cask_groups.quicklook.remove" 2>/dev/null)"; then
-      while IFS= read -r _line; do
-        _line="$(trim_ws "${_line}")"
-        [[ -z "${_line}" ]] && continue
-        tmp_dup_remove+=("${_line}")
-      done <<< "${_tmp}"
-    else
-      rules_ok="false"
-    fi
-
-    if _tmp="$(json_get_array "${rules_file}" "ai_vscode_extensions" 2>/dev/null)"; then
-      while IFS= read -r _line; do
-        _line="$(trim_ws "${_line}")"
-        [[ -z "${_line}" ]] && continue
-        tmp_ai_patterns+=("${_line}")
-      done <<< "${_tmp}"
-    else
-      rules_ok="false"
-    fi
-
-    if [[ "${rules_ok}" == "true" ]]; then
-      rule_known_bad_casks=("${tmp_known_bad[@]}")
-      rule_dup_quicklook_prefer="${tmp_dup_prefer}"
-      rule_dup_quicklook_remove=("${tmp_dup_remove[@]}")
-      rule_ai_vscode_patterns=("${tmp_ai_patterns[@]}")
-      rules_loaded="true"
-    else
-      log "WARN" "clean-config：规则文件解析失败，已回退到内置最小规则（文件：${rules_file}）"
-    fi
-  fi
+  mfds_clean_rules_init "${rules_file}" || true
 
   # ==========
   # 读取原始字段（尽量保持“除净化字段外不变”）
@@ -810,16 +625,16 @@ cmd_clean_config() {
   local has_quicklook_prefer="false"
   local c
   for c in "${brew_casks[@]}"; do
-    [[ "${c}" == "${rule_dup_quicklook_prefer}" ]] && has_quicklook_prefer="true"
+    [[ "${c}" == "${MFDS_CLEAN_RULE_DUP_QUICKLOOK_PREFER}" ]] && has_quicklook_prefer="true"
   done
   local casks_tmp=""
   for c in "${brew_casks[@]}"; do
     [[ -z "${c}" ]] && continue
-    if clean_rules__in_array "${c}" "${rule_known_bad_casks[@]}"; then
+    if clean_rules__in_array "${c}" "${MFDS_CLEAN_RULE_KNOWN_BAD_CASKS[@]}"; then
       casks_removed+=("${c}")
       continue
     fi
-    if [[ "${has_quicklook_prefer}" == "true" ]] && clean_rules__in_array "${c}" "${rule_dup_quicklook_remove[@]}"; then
+    if [[ "${has_quicklook_prefer}" == "true" ]] && clean_rules__in_array "${c}" "${MFDS_CLEAN_RULE_DUP_QUICKLOOK_REMOVE[@]}"; then
       casks_removed+=("${c}")
       continue
     fi
