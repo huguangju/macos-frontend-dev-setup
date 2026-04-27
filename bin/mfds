@@ -7,6 +7,16 @@ set -euo pipefail
 
 MFDS_VERSION="0.1.0"
 
+# mfds 仓库根目录（用于加载同仓库的 lib/*）
+# 说明：不用 readlink -f，保证 macOS bash 3.2 兼容
+MFDS_ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# 轻量 JSON 解析库：优先 python3（dot-path），缺失则自动回退到本脚本的 sed/awk 解析
+# shellcheck disable=SC1090
+if [[ -f "${MFDS_ROOT_DIR}/lib/json.sh" ]]; then
+  source "${MFDS_ROOT_DIR}/lib/json.sh"
+fi
+
 # mfds 运行时目录（日志/状态等）；不写入仓库
 MFDS_HOME="${HOME}/.mfds"
 MFDS_LOG_DIR="${MFDS_HOME}/logs"
@@ -634,21 +644,21 @@ cmd_clean_config() {
   # 读取原始字段（尽量保持“除净化字段外不变”）
   # ==========
   local meta_generated_at meta_hostname meta_os meta_mfds_version
-  meta_generated_at="$(config_read_string "${file}" "generated_at")"
-  meta_hostname="$(config_read_string "${file}" "hostname")"
-  meta_os="$(config_read_string "${file}" "os")"
-  meta_mfds_version="$(config_read_string "${file}" "mfds_version")"
+  meta_generated_at="$(config_get_string "${file}" "meta.generated_at" "generated_at")"
+  meta_hostname="$(config_get_string "${file}" "meta.hostname" "hostname")"
+  meta_os="$(config_get_string "${file}" "meta.os" "os")"
+  meta_mfds_version="$(config_get_string "${file}" "meta.mfds_version" "mfds_version")"
 
   local node_pref node_allow_nvm pnpm_enable_corepack
-  node_pref="$(config_read_string "${file}" "preferred_manager")"
+  node_pref="$(config_get_string "${file}" "node.preferred_manager" "preferred_manager")"
   [[ -n "${node_pref}" ]] || node_pref="fnm"
-  node_allow_nvm="$(config_read_bool "${file}" "allow_nvm")"
+  node_allow_nvm="$(config_get_bool "${file}" "node.allow_nvm" "allow_nvm")"
   [[ -n "${node_allow_nvm}" ]] || node_allow_nvm="true"
-  pnpm_enable_corepack="$(config_read_bool "${file}" "enable_corepack")"
+  pnpm_enable_corepack="$(config_get_bool "${file}" "node.pnpm.enable_corepack" "enable_corepack")"
   [[ -n "${pnpm_enable_corepack}" ]] || pnpm_enable_corepack="true"
 
   local apps_enabled
-  apps_enabled="$(config_read_bool "${file}" "enabled")"
+  apps_enabled="$(config_get_bool "${file}" "applications.enabled" "enabled")"
   [[ -n "${apps_enabled}" ]] || apps_enabled="false"
 
   local brew_taps=() brew_formulae=() brew_casks=()
@@ -656,12 +666,12 @@ cmd_clean_config() {
   local apps_items=()
 
   local _line
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_taps+=("${_line}"); done <<< "$(config_read_array "${file}" "taps")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_formulae+=("${_line}"); done <<< "$(config_read_array "${file}" "formulae")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_casks+=("${_line}"); done <<< "$(config_read_array "${file}" "casks")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_reco+=("${_line}"); done <<< "$(config_read_array "${file}" "recommended")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_opt+=("${_line}"); done <<< "$(config_read_array "${file}" "optional")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; apps_items+=("${_line}"); done <<< "$(config_read_array "${file}" "items")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_taps+=("${_line}"); done <<< "$(config_get_array "${file}" "brew.taps" "taps")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_formulae+=("${_line}"); done <<< "$(config_get_array "${file}" "brew.formulae" "formulae")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_casks+=("${_line}"); done <<< "$(config_get_array "${file}" "brew.casks" "casks")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_reco+=("${_line}"); done <<< "$(config_get_array "${file}" "vscode.extensions.recommended" "recommended")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_opt+=("${_line}"); done <<< "$(config_get_array "${file}" "vscode.extensions.optional" "optional")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; apps_items+=("${_line}"); done <<< "$(config_get_array "${file}" "applications.items" "items")"
 
   # ==========
   # 计算 proposed（仅修改净化字段）
@@ -1134,16 +1144,16 @@ cmd_apply_config() {
   local apps_items=()
 
   local _line
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_taps+=("${_line}"); done <<< "$(config_read_array "${file}" "taps")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_formulae+=("${_line}"); done <<< "$(config_read_array "${file}" "formulae")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_casks+=("${_line}"); done <<< "$(config_read_array "${file}" "casks")"
-  node_pref="$(config_read_string "${file}" "preferred_manager")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_taps+=("${_line}"); done <<< "$(config_get_array "${file}" "brew.taps" "taps")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_formulae+=("${_line}"); done <<< "$(config_get_array "${file}" "brew.formulae" "formulae")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_casks+=("${_line}"); done <<< "$(config_get_array "${file}" "brew.casks" "casks")"
+  node_pref="$(config_get_string "${file}" "node.preferred_manager" "preferred_manager")"
   [[ -n "${node_pref}" ]] || node_pref="fnm"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_reco+=("${_line}"); done <<< "$(config_read_array "${file}" "recommended")"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_opt+=("${_line}"); done <<< "$(config_read_array "${file}" "optional")"
-  apps_enabled="$(config_read_bool "${file}" "enabled")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_reco+=("${_line}"); done <<< "$(config_get_array "${file}" "vscode.extensions.recommended" "recommended")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_opt+=("${_line}"); done <<< "$(config_get_array "${file}" "vscode.extensions.optional" "optional")"
+  apps_enabled="$(config_get_bool "${file}" "applications.enabled" "enabled")"
   [[ -n "${apps_enabled}" ]] || apps_enabled="false"
-  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; apps_items+=("${_line}"); done <<< "$(config_read_array "${file}" "items")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; apps_items+=("${_line}"); done <<< "$(config_get_array "${file}" "applications.items" "items")"
 
   # ==========
   # 预演输出
@@ -1215,6 +1225,71 @@ cmd_apply_config() {
     log "INFO" "apply-config 完成。状态已写入：${MFDS_STATE_FILE}"
     log "INFO" "本次日志文件：${MFDS_CURRENT_LOG}"
   fi
+}
+
+config_get_string() {
+  # 优先 python3（dot-path），否则回退到老的正则解析（key）。
+  # 用法：config_get_string <file> <dot_path> <fallback_key>
+  local file="$1"
+  local dot_path="$2"
+  local fallback_key="$3"
+
+  if declare -F json_get_string >/dev/null 2>&1 && ensure_cmd python3; then
+    local out rc
+    set +e
+    out="$(json_get_string "${file}" "${dot_path}" 2>/dev/null)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 && -n "${out}" ]]; then
+      printf '%s' "${out}"
+      return 0
+    fi
+  fi
+
+  config_read_string "${file}" "${fallback_key}"
+}
+
+config_get_bool() {
+  # 用法：config_get_bool <file> <dot_path> <fallback_key>
+  local file="$1"
+  local dot_path="$2"
+  local fallback_key="$3"
+
+  if declare -F json_get_bool >/dev/null 2>&1 && ensure_cmd python3; then
+    local out rc
+    set +e
+    out="$(json_get_bool "${file}" "${dot_path}" 2>/dev/null)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 && -n "${out}" ]]; then
+      printf '%s' "${out}"
+      return 0
+    fi
+  fi
+
+  config_read_bool "${file}" "${fallback_key}"
+}
+
+config_get_array() {
+  # 用法：config_get_array <file> <dot_path> <fallback_key>
+  # 说明：空数组是合法值；若 python3 成功解析（exit=0），即使无输出也不回退。
+  local file="$1"
+  local dot_path="$2"
+  local fallback_key="$3"
+
+  if declare -F json_get_array >/dev/null 2>&1 && ensure_cmd python3; then
+    local out rc
+    set +e
+    out="$(json_get_array "${file}" "${dot_path}" 2>/dev/null)"
+    rc=$?
+    set -e
+    if [[ "${rc}" -eq 0 ]]; then
+      printf '%s' "${out}"
+      return 0
+    fi
+  fi
+
+  config_read_array "${file}" "${fallback_key}"
 }
 
 config_schema_version() {
