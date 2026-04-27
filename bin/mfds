@@ -1,0 +1,1798 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ==========
+# mfds：macos-frontend-dev-setup 主入口
+# ==========
+
+MFDS_VERSION="0.1.0"
+
+# mfds 运行时目录（日志/状态等）；不写入仓库
+MFDS_HOME="${HOME}/.mfds"
+MFDS_LOG_DIR="${MFDS_HOME}/logs"
+MFDS_STATE_FILE="${MFDS_HOME}/state.json"
+
+mkdir -p "${MFDS_LOG_DIR}"
+
+log() {
+  # 中文日志，便于用户理解；同时写入日志文件
+  local level="$1"; shift
+  local msg
+  msg=$(printf '[%s] %s\n' "${level}" "$*")
+  # tee：既输出到 stderr，也追加到当前日志文件（若尚未初始化，则写到 /dev/null）
+  printf '%s' "${msg}" | tee -a "${MFDS_CURRENT_LOG:-/dev/null}" >&2 || true
+}
+
+die() {
+  log "ERROR" "$*"
+  exit 1
+}
+
+ensure_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+ensure_state_file() {
+  # 状态文件：用于记录最后一次 install 的 profile/modules 以及逐模块执行结果
+  # - 不依赖 jq
+  # - 采用“整文件重写”策略，保证 JSON 稳定且不容易损坏
+  if [[ ! -f "${MFDS_STATE_FILE}" ]]; then
+    mkdir -p "$(dirname "${MFDS_STATE_FILE}")"
+    cat > "${MFDS_STATE_FILE}" <<EOF || true
+{
+  "version": 2,
+  "updated_at": "$(date -u +%FT%TZ)",
+  "last_profile": "",
+  "last_modules": [],
+  "modules": {}
+}
+EOF
+    return 0
+  fi
+
+  # 若 state 文件损坏/为空（例如：{}），则直接重置为 v2 空结构
+  local v
+  v="$(state_detect_version)"
+  if [[ -z "${v}" ]]; then
+    cat > "${MFDS_STATE_FILE}" <<EOF || true
+{
+  "version": 2,
+  "updated_at": "$(date -u +%FT%TZ)",
+  "last_profile": "",
+  "last_modules": [],
+  "modules": {}
+}
+EOF
+    return 0
+  fi
+
+  # 若检测到旧版 state（v1），尽量做一次轻量迁移到 v2（保持可观测性）
+  state_migrate_v1_to_v2_if_needed || true
+}
+
+json_escape() {
+  # 仅满足本脚本输出需求的最小转义（避免引入 jq/python）
+  # - 处理：反斜杠、双引号、换行、回车、TAB
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "${s}"
+}
+
+trim_ws() {
+  # 去除首尾空白（用于解析命令输出）
+  # shellcheck disable=SC2001
+  printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
+json_array_multiline() {
+  # 从 stdin 读取多行文本，输出稳定 JSON array（每项一行，便于后续解析）
+  # - 自动过滤空行
+  # - 自动做最小 JSON 转义
+  # - indent：数组闭合 ']' 的缩进（item 缩进为 indent+2）
+  local indent="${1:-0}"
+  local arr_indent item_indent
+  printf -v arr_indent '%*s' "${indent}" ""
+  printf -v item_indent '%*s' "$((indent+2))" ""
+
+  local items=()
+  local line
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="$(trim_ws "${line}")"
+    [[ -z "${line}" ]] && continue
+    items+=("${line}")
+  done
+
+  if [[ "${#items[@]}" -eq 0 ]]; then
+    printf '[]'
+    return 0
+  fi
+
+  printf '[\n'
+  local i
+  for ((i=0; i<${#items[@]}; i++)); do
+    local esc
+    esc="$(json_escape "${items[$i]}")"
+    if [[ "${i}" -eq 0 ]]; then
+      printf '%s"%s"' "${item_indent}" "${esc}"
+    else
+      printf ',\n%s"%s"' "${item_indent}" "${esc}"
+    fi
+  done
+  printf '\n%s]' "${arr_indent}"
+}
+
+is_ai_vscode_extension() {
+  # 将 AI 类扩展归到 optional（默认不强制安装，通常需要登录/订阅）
+  # 说明：这里用“白名单 + 轻量通配”策略，避免误伤太多扩展
+  local ext="$1"
+  case "${ext}" in
+    anthropic.claude-code) return 0 ;;
+    github.copilot|github.copilot-chat|github.copilot-labs|github.copilot-nightly) return 0 ;;
+    github.copilot-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+state_detect_version() {
+  if [[ ! -f "${MFDS_STATE_FILE}" ]]; then
+    printf '%s' "0"
+    return 0
+  fi
+
+  # 只要能读到首个 "version" 的数字即可（我们的 state 输出格式稳定）
+  awk -F: '
+    /"version"[[:space:]]*:/ {
+      gsub(/[^0-9]/, "", $2);
+      print $2;
+      exit
+    }
+  ' "${MFDS_STATE_FILE}" 2>/dev/null || true
+}
+
+state_migrate_v1_to_v2_if_needed() {
+  local v
+  v="$(state_detect_version)"
+  [[ -z "${v}" ]] && return 0
+  [[ "${v}" == "2" ]] && return 0
+  [[ "${v}" != "1" ]] && return 0
+
+  # v1 -> v2：尽量保留 profile/modules（如果能解析出来的话）
+  local old_profile old_modules_raw
+  old_profile="$(sed -nE 's/^[[:space:]]*"profile"[[:space:]]*:[[:space:]]*"([^"]*)".*$/\1/p' "${MFDS_STATE_FILE}" | tail -n 1 || true)"
+  old_modules_raw="$(sed -nE 's/.*"modules"[[:space:]]*:[[:space:]]*\[(.*)\].*$/\1/p' "${MFDS_STATE_FILE}" | tail -n 1 || true)"
+
+  local migrated_modules=()
+  if [[ -n "${old_modules_raw}" ]]; then
+    # old_modules_raw 类似："base", "terminal"
+    # shellcheck disable=SC2206
+    migrated_modules=($(printf '%s' "${old_modules_raw}" | tr -d '"' | tr ',' ' ')) || true
+  fi
+
+  state_runtime_reset
+  state_runtime_set_run "${old_profile:-}" "${migrated_modules[@]}"
+  state_write_file
+}
+
+state_runtime_reset() {
+  # bash 3.2：不用关联数组；用平行数组记录模块执行结果
+  STATE_LAST_PROFILE=""
+  STATE_LAST_MODULES=()
+
+  STATE_MODULE_IDS=()
+  STATE_MODULE_STATUS=()
+  STATE_MODULE_TS=()
+  STATE_MODULE_ERROR=()
+}
+
+state_runtime_set_run() {
+  local profile="$1"; shift || true
+  STATE_LAST_PROFILE="${profile}"
+  STATE_LAST_MODULES=("$@")
+
+  # 每次新的 install/run 都清空逐模块结果（由安装循环逐步写入）
+  STATE_MODULE_IDS=()
+  STATE_MODULE_STATUS=()
+  STATE_MODULE_TS=()
+  STATE_MODULE_ERROR=()
+}
+
+state_runtime_set_module_status() {
+  local module_id="$1"
+  local status="$2"     # ok/failed/skipped
+  local ts="$3"
+  local error="${4:-}"
+
+  local i
+  for ((i=0; i<${#STATE_MODULE_IDS[@]}; i++)); do
+    if [[ "${STATE_MODULE_IDS[$i]}" == "${module_id}" ]]; then
+      STATE_MODULE_STATUS[$i]="${status}"
+      STATE_MODULE_TS[$i]="${ts}"
+      STATE_MODULE_ERROR[$i]="${error}"
+      return 0
+    fi
+  done
+
+  STATE_MODULE_IDS+=("${module_id}")
+  STATE_MODULE_STATUS+=("${status}")
+  STATE_MODULE_TS+=("${ts}")
+  STATE_MODULE_ERROR+=("${error}")
+}
+
+state_write_file() {
+  local updated_at
+  updated_at="$(date -u +%FT%TZ)"
+
+  # last_modules
+  local last_modules_json=""
+  local i
+  for ((i=0; i<${#STATE_LAST_MODULES[@]}; i++)); do
+    [[ "${i}" -gt 0 ]] && last_modules_json+=", "
+    last_modules_json+="\"${STATE_LAST_MODULES[$i]}\""
+  done
+
+  # modules block（按执行顺序输出，保证格式稳定可解析）
+  local modules_json=""
+  for ((i=0; i<${#STATE_MODULE_IDS[@]}; i++)); do
+    local mid="${STATE_MODULE_IDS[$i]}"
+    local st="${STATE_MODULE_STATUS[$i]}"
+    local ts="${STATE_MODULE_TS[$i]}"
+    local err="${STATE_MODULE_ERROR[$i]}"
+
+    [[ "${i}" -gt 0 ]] && modules_json+=",\n"
+
+    modules_json+="    \"${mid}\": {\n"
+    modules_json+="      \"status\": \"${st}\",\n"
+    modules_json+="      \"ts\": \"${ts}\""
+    if [[ -n "${err}" ]]; then
+      modules_json+=",\n      \"error\": \"$(json_escape "${err}")\""
+    fi
+    modules_json+="\n    }"
+  done
+
+  # 写入（整文件覆盖）
+  cat > "${MFDS_STATE_FILE}" <<EOF || true
+{
+  "version": 2,
+  "updated_at": "${updated_at}",
+  "last_profile": "$(json_escape "${STATE_LAST_PROFILE}")",
+  "last_modules": [ ${last_modules_json} ],
+  "modules": {
+$(printf '%b' "${modules_json}")
+  }
+}
+EOF
+}
+
+# 从 state.json（v2、稳定格式）解析：last_profile / last_modules / modules 状态
+# 说明：
+# - 不使用 jq（避免额外依赖）
+# - 只解析我们自己写出的稳定 JSON（state_write_file 输出）
+state_parse_last_profile() {
+  sed -nE 's/^[[:space:]]*"last_profile"[[:space:]]*:[[:space:]]*"([^"]*)".*$/\1/p' "${MFDS_STATE_FILE}" | tail -n 1 || true
+}
+
+state_parse_last_modules() {
+  # last_modules 在我们输出中是一行： "last_modules": [ "a", "b" ],
+  local raw
+  raw="$(sed -nE 's/.*"last_modules"[[:space:]]*:[[:space:]]*\[(.*)\].*$/\1/p' "${MFDS_STATE_FILE}" | tail -n 1 || true)"
+  if [[ -z "${raw}" ]]; then
+    return 0
+  fi
+  # raw 类似："base", "terminal"
+  # shellcheck disable=SC2206
+  local arr=($(printf '%s' "${raw}" | tr -d '"' | tr ',' ' ')) || true
+  printf '%s\n' "${arr[@]}"
+}
+
+state_list_failed_modules() {
+  # 扫描 modules 块，找出 status == failed 的模块 id
+  # 输出：每行一个 module_id
+  awk '
+    BEGIN { in_modules=0; cur="" }
+    /"modules"[[:space:]]*:[[:space:]]*{/ { in_modules=1; next }
+    in_modules && $0 ~ /^  }/ { in_modules=0; exit }
+    in_modules && $0 ~ /^[[:space:]]*"/ && $0 ~ /:[[:space:]]*{/ {
+      cur=$0
+      sub(/^[[:space:]]*"/, "", cur)
+      sub(/".*$/, "", cur)
+      next
+    }
+    in_modules && $0 ~ /"status"[[:space:]]*:[[:space:]]*"failed"/ {
+      if (cur != "") { print cur; cur=""; }
+    }
+  ' "${MFDS_STATE_FILE}" 2>/dev/null || true
+}
+
+state_runtime_load_from_file() {
+  # 将 state.json（v2）加载进运行时数组，以便“整文件重写”时保留历史模块状态
+  # 注意：为避免双重转义，这里不保留旧 error 字段（resume 会在失败时写入新的 error）
+  state_runtime_reset
+
+  STATE_LAST_PROFILE="$(state_parse_last_profile || true)"
+  STATE_LAST_MODULES=()
+  local _m
+  while IFS= read -r _m; do
+    [[ -z "${_m}" ]] && continue
+    STATE_LAST_MODULES+=("${_m}")
+  done <<< "$(state_parse_last_modules || true)"
+
+  # 解析 modules.<id>.{status,ts}
+  local line mid st ts
+  while IFS=$'\t' read -r mid st ts; do
+    [[ -z "${mid}" ]] && continue
+    state_runtime_set_module_status "${mid}" "${st}" "${ts}"
+  done < <(awk '
+    BEGIN { in_modules=0; cur=""; st=""; ts="" }
+    /"modules"[[:space:]]*:[[:space:]]*{/ { in_modules=1; next }
+    in_modules && $0 ~ /^  }/ { in_modules=0; exit }
+    in_modules && $0 ~ /^[[:space:]]*"/ && $0 ~ /:[[:space:]]*{/ {
+      cur=$0
+      sub(/^[[:space:]]*"/, "", cur)
+      sub(/".*$/, "", cur)
+      st=""; ts=""
+      next
+    }
+    in_modules && $0 ~ /"status"[[:space:]]*:/ {
+      st=$0
+      sub(/.*"status"[[:space:]]*:[[:space:]]*"/, "", st)
+      sub(/".*$/, "", st)
+      next
+    }
+    in_modules && $0 ~ /"ts"[[:space:]]*:/ {
+      ts=$0
+      sub(/.*"ts"[[:space:]]*:[[:space:]]*"/, "", ts)
+      sub(/".*$/, "", ts)
+      next
+    }
+    in_modules && $0 ~ /^    }/ {
+      if (cur != "") { printf "%s\t%s\t%s\n", cur, st, ts; }
+      cur=""; st=""; ts="";
+      next
+    }
+  ' "${MFDS_STATE_FILE}" 2>/dev/null || true)
+}
+
+repo_root() {
+  (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+}
+
+is_darwin() {
+  [[ "$(uname -s)" == "Darwin" ]]
+}
+
+prompt() {
+  # 读取用户输入（支持默认值）
+  local msg="$1"
+  local default="${2:-}"
+  local ans=""
+
+  if [[ -n "${default}" ]]; then
+    read -r -p "${msg} [默认：${default}] " ans || true
+    if [[ -z "${ans}" ]]; then ans="${default}"; fi
+  else
+    read -r -p "${msg} " ans || true
+  fi
+  printf '%s' "${ans}"
+}
+
+load_brew_shellenv() {
+  # 根据 CPU 架构选择正确的 brew 路径，并在当前进程中加载环境变量
+  if [[ -x "/opt/homebrew/bin/brew" ]]; then
+    # Apple Silicon
+    eval "$(/opt/homebrew/bin/brew shellenv)"
+    return 0
+  fi
+  if [[ -x "/usr/local/bin/brew" ]]; then
+    # Intel
+    eval "$(/usr/local/bin/brew shellenv)"
+    return 0
+  fi
+  if ensure_cmd brew; then
+    eval "$(brew shellenv)"
+    return 0
+  fi
+  return 1
+}
+
+bootstrap_macos() {
+  # 1) Xcode Command Line Tools
+  if ensure_cmd xcode-select; then
+    if xcode-select -p >/dev/null 2>&1; then
+      log "INFO" "✓ 已检测到 Xcode Command Line Tools"
+    else
+      log "WARN" "未检测到 Xcode Command Line Tools，尝试触发安装（会弹出系统安装窗口）"
+      xcode-select --install >/dev/null 2>&1 || true
+      log "WARN" "请在系统弹窗中完成安装后，重新运行 mfds install"
+    fi
+  else
+    log "WARN" "未找到 xcode-select（这在 macOS 上不太正常），将继续尝试后续步骤"
+  fi
+
+  # 2) Homebrew
+  if ensure_cmd brew; then
+    log "INFO" "✓ Homebrew 已安装：$(command -v brew)"
+  else
+    log "INFO" "未检测到 Homebrew，开始安装（官方脚本）"
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  fi
+
+  # 3) 为当前脚本加载 brew 环境（避免 brew 安装后仍找不到命令）
+  if ! load_brew_shellenv; then
+    die "无法加载 Homebrew 环境（未找到 brew 可执行文件）"
+  fi
+  log "INFO" "✓ brew 可用：$(command -v brew)"
+}
+
+modules_all() {
+  # 注意：macOS 自带 bash 版本较老（3.2），这里避免使用关联数组
+  printf '%s\n' \
+    "base" \
+    "terminal" \
+    "ide" \
+    "frontend-runtime" \
+    "debugging" \
+    "network-tools" \
+    "containers" \
+    "productivity"
+}
+
+modules_default() {
+  printf '%s\n' \
+    "base" \
+    "terminal" \
+    "ide" \
+    "frontend-runtime" \
+    "debugging"
+}
+
+profile_full() { modules_all; }
+profile_min() { modules_default; }
+
+module_title() {
+  case "$1" in
+    base) echo "基础与系统依赖" ;;
+    terminal) echo "终端与 Shell 体验" ;;
+    ide) echo "IDE / 编辑器 / AI 工具" ;;
+    frontend-runtime) echo "Node.js 与包管理" ;;
+    debugging) echo "浏览器与调试" ;;
+    network-tools) echo "API / 抓包 / 网络调试" ;;
+    containers) echo "容器与本地服务" ;;
+    productivity) echo "效率工具" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+contains_module() {
+  local target="$1"; shift
+  local m
+  for m in "$@"; do
+    if [[ "${m}" == "${target}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+brew_bundle_module() {
+  local module_id="$1"
+  local root="$2"
+  local brewfile="${root}/modules/brewfiles/${module_id}.Brewfile"
+
+  if [[ ! -f "${brewfile}" ]]; then
+    die "未找到 Brewfile：${brewfile}"
+  fi
+
+  log "INFO" "开始安装模块：${module_id}（$(module_title "${module_id}")）"
+  # 说明：brew bundle 不支持 --no-lock（否则会报错 invalid option）
+  # 注意：为了在失败时仍能更新 state.json，这里用 if 包裹以规避 set -e 直接退出
+  if brew bundle --file "${brewfile}"; then
+    log "INFO" "完成模块：${module_id}"
+    return 0
+  fi
+
+  log "ERROR" "模块失败：${module_id}（brew bundle 退出码：$?）"
+  return 1
+}
+
+ensure_brew_formula() {
+  # 确保某个 formula 已安装（幂等）
+  local name="$1"
+  if brew list --formula "${name}" >/dev/null 2>&1; then
+    log "INFO" "✓ brew ${name} 已安装"
+    return 0
+  fi
+  log "INFO" "未检测到 ${name}，开始安装：brew install ${name}"
+  brew install "${name}"
+}
+
+install_vscode_extensions_if_needed() {
+  # 在 IDE 模块安装完成后，按清单安装 VS Code 扩展
+  local root="$1"
+
+  if ! contains_module "ide" "${selected_modules[@]}"; then
+    return 0
+  fi
+
+  local installer="${root}/modules/scripts/vscode_extensions.sh"
+  local list_reco="${root}/modules/ide/vscode-extensions.recommended.txt"
+  local list_opt="${root}/modules/ide/vscode-extensions.optional.txt"
+
+  if [[ ! -f "${installer}" ]]; then
+    log "WARN" "未找到扩展安装脚本：${installer}"
+    return 0
+  fi
+
+  log "INFO" "准备安装 VS Code 扩展（推荐清单）"
+  bash "${installer}" "${list_reco}" || log "WARN" "推荐扩展安装未完成（可能未启用 code 命令）"
+
+  local yn
+  yn="$(prompt "是否安装「可选」VS Code 扩展（包含 AI/主题/特定业务）？(y/N)" "N")"
+  case "${yn}" in
+    y|Y|yes|YES)
+      bash "${installer}" "${list_opt}" || log "WARN" "可选扩展安装未完成（可能未启用 code 命令）"
+      ;;
+    *) log "INFO" "已跳过可选扩展安装" ;;
+  esac
+}
+
+usage() {
+  cat <<EOF
+mfds ${MFDS_VERSION}
+
+用法：
+  mfds install        交互式安装（全量/自定义/渐进式）
+  mfds resume         重试上次失败的模块（读取 ~/.mfds/state.json）
+  mfds audit          只读盘点当前系统并导出报告
+  mfds doctor         检查基础依赖（xcode/brew 等）
+  mfds self-test      运行只读自检（help/doctor/audit/默认模块 dry-run）
+  mfds export-config  导出单文件迁移配置（JSON）
+  mfds clean-config   生成净化建议报告，并确认后输出 cleaned.json
+  mfds apply-config   导入配置并复刻环境（支持 --dry-run）
+  mfds help           显示帮助
+
+apply-config 参数：
+  --file <path>               （必填）导出的 mfds 配置 JSON（schema_version=1）
+  --dry-run                   仅预演（不安装、不改系统、不写 state）
+  --skip-vscode-extensions    跳过 VS Code 扩展安装
+  --skip-node                 跳过 Node/pnpm 配置
+  --skip-casks                跳过 brew casks 安装
+  --skip-formulae             跳过 brew formulae 安装
+
+clean-config 参数：
+  --file <path>               （必填）输入 raw 配置 JSON（schema_version=1）
+  --out <base>                输出基名（默认：与输入同目录同基名）
+  --yes                       跳过交互确认，直接生成 cleaned.json
+  --formulae-mode leaves|keep formulae 净化策略（默认 leaves）
+EOF
+}
+
+cmd_help() { usage; }
+
+cmd_clean_config() {
+  # 对 export-config 生成的 raw JSON 做分析，输出“可解释的净化建议报告”，并在确认后生成 cleaned.json
+  # Task 1：仅实现命令入口 + 参数解析 + 基础校验（不做任何实际净化逻辑）
+  local file="" out="" yes="false" formulae_mode="leaves"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --file) file="${2:-}"; shift 2 ;;
+      --out) out="${2:-}"; shift 2 ;;
+      --yes) yes="true"; shift ;;
+      --formulae-mode) formulae_mode="${2:-}"; shift 2 ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+
+  [[ -n "${file}" ]] || die "clean-config：--file 为必填参数"
+  [[ -f "${file}" ]] || die "clean-config：配置文件不存在：${file}"
+  case "${formulae_mode}" in
+    leaves|keep) ;;
+    *) die "--formulae-mode 仅支持 leaves|keep" ;;
+  esac
+
+  # 预留参数：out/yes 在 Task 2+ 才会使用；此处只确保解析无误
+  echo "mfds clean-config：尚未实现" >&2
+  return 1
+}
+
+cmd_export_config() {
+  # 导出单文件迁移配置（JSON）
+  local out=""
+  local include_apps="true"
+  local clean="false"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --out) out="${2:-}"; shift 2 ;;
+      --include-applications) include_apps="${2:-}"; shift 2 ;;
+      --clean) clean="true"; shift ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+
+  local ts host root
+  ts="$(date +%Y%m%d-%H%M%S)"
+  host="$(hostname -s 2>/dev/null || hostname || true)"
+  root="$(repo_root)"
+  [[ -z "${out}" ]] && out="${root}/mfds-config-${host}-${ts}.json"
+
+  # 参数校验
+  case "${include_apps}" in
+    true|false) ;;
+    *) die "--include-applications 仅支持 true|false，当前：${include_apps}" ;;
+  esac
+
+  # 尽量确保 brew 可用（即使用户未手动把 brew 加到 PATH）
+  if is_darwin; then
+    load_brew_shellenv >/dev/null 2>&1 || true
+  fi
+
+  # ==========
+  # 采集：brew taps/formulae/casks
+  # ==========
+  local brew_taps="" brew_formulae="" brew_casks=""
+  local brew_leaves=""
+  if ensure_cmd brew; then
+    brew_taps="$(brew tap 2>/dev/null || true)"
+    brew_formulae="$(brew list --formula 2>/dev/null || true)"
+    brew_casks="$(brew list --cask 2>/dev/null || true)"
+    brew_leaves="$(brew leaves 2>/dev/null || true)"
+  fi
+  brew_taps="$(printf '%s\n' "${brew_taps}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  brew_formulae="$(printf '%s\n' "${brew_formulae}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  brew_casks="$(printf '%s\n' "${brew_casks}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  brew_leaves="$(printf '%s\n' "${brew_leaves}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+
+  export_config_clean_casks() {
+    # 从 stdin 读取 cask 列表，输出 cleaned 列表（去掉已知冲突/重复项）
+    # - docker-desktop：已知在部分版本中会报 cask 定义错误/冲突
+    # - quicklook-video：与 qlvideo 功能重叠，默认移除
+    sed '/^$/d' \
+      | sed '/^docker-desktop$/d' \
+      | sed '/^quicklook-video$/d' \
+      | LC_ALL=C sort -u
+  }
+
+  # ==========
+  # 采集：VS Code extensions（recommended/optional；AI 默认为 optional）
+  # ==========
+  local vscode_exts=""
+  if ensure_cmd code; then
+    vscode_exts="$(code --list-extensions 2>/dev/null || true)"
+  fi
+
+  local vscode_reco_lines="" vscode_opt_lines=""
+  local ext
+  while IFS= read -r ext || [[ -n "${ext}" ]]; do
+    ext="$(trim_ws "${ext}")"
+    [[ -z "${ext}" ]] && continue
+    if is_ai_vscode_extension "${ext}"; then
+      vscode_opt_lines+="${ext}"$'\n'
+    else
+      vscode_reco_lines+="${ext}"$'\n'
+    fi
+  done <<< "${vscode_exts}"
+
+  local vscode_reco="" vscode_opt=""
+  vscode_reco="$(printf '%s' "${vscode_reco_lines}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  vscode_opt="$(printf '%s' "${vscode_opt_lines}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+
+  # ==========
+  # 采集：node preferred_manager（~/.nvm/nvm.sh 存在则 nvm，否则 fnm）
+  # ==========
+  local node_pref="fnm"
+  if [[ -s "${HOME}/.nvm/nvm.sh" ]]; then
+    node_pref="nvm"
+  fi
+
+  # ==========
+  # 采集：Applications（/Applications + /Applications/Utilities，合并去重）
+  # ==========
+  local apps_enabled="false"
+  local apps_items=""
+  if [[ "${include_apps}" == "true" ]] && is_darwin; then
+    apps_enabled="true"
+    local dir entry
+    local apps_lines=""
+    for dir in "/Applications" "/Applications/Utilities"; do
+      [[ -d "${dir}" ]] || continue
+      while IFS= read -r entry || [[ -n "${entry}" ]]; do
+        entry="$(trim_ws "${entry}")"
+        [[ -z "${entry}" ]] && continue
+        # 只保留 .app（其余如 .DS_Store 等跳过）
+        case "${entry}" in
+          *.app) apps_lines+="${entry}"$'\n' ;;
+          *) ;;
+        esac
+      done < <(ls -1 "${dir}" 2>/dev/null || true)
+    done
+    apps_items="$(printf '%s' "${apps_lines}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  fi
+
+  mkdir -p "$(dirname "${out}")"
+  export_config_write_json() {
+    # $1: output path
+    # $2: brew_formulae_lines
+    # $3: brew_casks_lines
+    local out_path="$1"
+    local formulae_lines="$2"
+    local casks_lines="$3"
+
+    local tmp
+    tmp="$(mktemp "${out_path}".tmp.XXXXXX)"
+
+    {
+      printf '{\n'
+      printf '  "schema_version": 1,\n'
+      printf '  "meta": {\n'
+      printf '    "generated_at": "%s",\n' "$(date -u +%FT%TZ)"
+      printf '    "hostname": "%s",\n' "$(json_escape "${host}")"
+      printf '    "os": "%s",\n' "$(json_escape "$(uname -a 2>/dev/null || true)")"
+      printf '    "mfds_version": "%s"\n' "${MFDS_VERSION}"
+      printf '  },\n'
+
+      printf '  "brew": {\n'
+      printf '    "taps": '
+      printf '%s\n' "${brew_taps}" | json_array_multiline 4
+      printf ',\n'
+      printf '    "formulae": '
+      printf '%s\n' "${formulae_lines}" | json_array_multiline 4
+      printf ',\n'
+      printf '    "casks": '
+      printf '%s\n' "${casks_lines}" | json_array_multiline 4
+      printf '\n'
+      printf '  },\n'
+
+      printf '  "node": {\n'
+      printf '    "preferred_manager": "%s",\n' "${node_pref}"
+      printf '    "allow_nvm": true,\n'
+      printf '    "pnpm": { "enable_corepack": true }\n'
+      printf '  },\n'
+
+      printf '  "vscode": {\n'
+      printf '    "extensions": {\n'
+      printf '      "recommended": '
+      printf '%s\n' "${vscode_reco}" | json_array_multiline 6
+      printf ',\n'
+      printf '      "optional": '
+      printf '%s\n' "${vscode_opt}" | json_array_multiline 6
+      printf '\n'
+      printf '    }\n'
+      printf '  },\n'
+
+      printf '  "applications": {\n'
+      printf '    "enabled": %s,\n' "${apps_enabled}"
+      printf '    "items": '
+      printf '%s\n' "${apps_items}" | json_array_multiline 4
+      printf '\n'
+      printf '  }\n'
+      printf '}\n'
+    } > "${tmp}"
+
+    mv -f "${tmp}" "${out_path}"
+  }
+
+  if [[ "${clean}" == "true" ]]; then
+    # 计算 base，并输出 raw+cleaned
+    local base="${out}"
+    case "${base}" in
+      *.json) base="${base%.json}" ;;
+    esac
+
+    local out_raw="${base}.raw.json"
+    local out_cleaned="${base}.cleaned.json"
+
+    export_config_write_json "${out_raw}" "${brew_formulae}" "${brew_casks}"
+
+    local cleaned_formulae="${brew_leaves}"
+    local cleaned_casks=""
+    cleaned_casks="$(printf '%s\n' "${brew_casks}" | export_config_clean_casks || true)"
+
+    export_config_write_json "${out_cleaned}" "${cleaned_formulae}" "${cleaned_casks}"
+
+    log "INFO" "✓ 已导出 raw：${out_raw}"
+    log "INFO" "✓ 已导出 cleaned：${out_cleaned}（推荐用于新机 apply-config）"
+  else
+    export_config_write_json "${out}" "${brew_formulae}" "${brew_casks}"
+    log "INFO" "✓ 已导出配置：${out}"
+  fi
+}
+
+cmd_apply_config() {
+  # 导入配置并复刻环境（无 jq；仅解析 export-config 生成的稳定 JSON）
+  local file=""
+  local dry_run="false"
+  local skip_vscode="false"
+  local skip_node="false"
+  local skip_casks="false"
+  local skip_formulae="false"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --file) file="${2:-}"; shift 2 ;;
+      --dry-run) dry_run="true"; shift ;;
+      --skip-vscode-extensions) skip_vscode="true"; shift ;;
+      --skip-node) skip_node="true"; shift ;;
+      --skip-casks) skip_casks="true"; shift ;;
+      --skip-formulae) skip_formulae="true"; shift ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+
+  [[ -n "${file}" ]] || die "apply-config：--file 为必填参数"
+  [[ -f "${file}" ]] || die "apply-config：配置文件不存在：${file}"
+
+  local root
+  root="$(repo_root)"
+
+  # ==========
+  # 解析配置（schema_version=1；稳定格式；不依赖 jq）
+  # ==========
+  local schema_v
+  schema_v="$(config_schema_version "${file}")"
+  [[ "${schema_v}" == "1" ]] || die "apply-config：仅支持 schema_version=1（当前：${schema_v:-空}）"
+
+  local brew_taps=() brew_formulae=() brew_casks=()
+  local node_pref=""
+  local vscode_reco=() vscode_opt=()
+  local apps_enabled="false"
+  local apps_items=()
+
+  local _line
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_taps+=("${_line}"); done <<< "$(config_read_array "${file}" "taps")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_formulae+=("${_line}"); done <<< "$(config_read_array "${file}" "formulae")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; brew_casks+=("${_line}"); done <<< "$(config_read_array "${file}" "casks")"
+  node_pref="$(config_read_string "${file}" "preferred_manager")"
+  [[ -n "${node_pref}" ]] || node_pref="fnm"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_reco+=("${_line}"); done <<< "$(config_read_array "${file}" "recommended")"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; vscode_opt+=("${_line}"); done <<< "$(config_read_array "${file}" "optional")"
+  apps_enabled="$(config_read_bool "${file}" "enabled")"
+  [[ -n "${apps_enabled}" ]] || apps_enabled="false"
+  while IFS= read -r _line; do [[ -z "${_line}" ]] && continue; apps_items+=("${_line}"); done <<< "$(config_read_array "${file}" "items")"
+
+  # ==========
+  # 预演输出
+  # ==========
+  log "INFO" "apply-config：读取配置：${file}"
+  log "INFO" "brew：taps=${#brew_taps[@]} formulae=${#brew_formulae[@]} casks=${#brew_casks[@]}"
+  log "INFO" "node：preferred_manager=${node_pref}（skip_node=${skip_node}）"
+  log "INFO" "vscode：recommended=${#vscode_reco[@]} optional=${#vscode_opt[@]}（skip_vscode=${skip_vscode}）"
+  log "INFO" "applications：enabled=${apps_enabled} items=${#apps_items[@]}"
+
+  local ts
+  ts="$(date +%Y%m%d-%H%M%S)"
+
+  # ==========
+  # state.json（仅非 dry-run）
+  # ==========
+  local apply_ids=("apply:brew-taps" "apply:brew-formulae" "apply:brew-casks" "apply:node" "apply:vscode" "apply:manual")
+  if [[ "${dry_run}" != "true" ]]; then
+    ensure_state_file
+    state_runtime_load_from_file
+    state_runtime_set_run "apply-config" "${apply_ids[@]}"
+    state_write_file
+  fi
+
+  # ==========
+  # bootstrap（非 dry-run）
+  # ==========
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run 模式：不会触发 bootstrap（Xcode CLT/Homebrew）与任何安装动作"
+  else
+    if ! is_darwin; then
+      die "apply-config 仅支持 macOS（Darwin）。当前系统：$(uname -s)"
+    fi
+    bootstrap_macos
+  fi
+
+  # ==========
+  # Brew：taps / formulae / casks（幂等安装；不使用 brew bundle）
+  # ==========
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run：将按顺序应用 brew taps → formulae → casks"
+  else
+    load_brew_shellenv >/dev/null 2>&1 || true
+    ensure_cmd brew || die "apply-config：未找到 brew（bootstrap 后仍不可用）"
+  fi
+
+  apply_record_step "${dry_run}" "apply:brew-taps" apply_brew_taps "${dry_run}" "${skip_formulae}" "${skip_casks}" "${file}" "${root}" "${brew_taps[@]}"
+  apply_record_step "${dry_run}" "apply:brew-formulae" apply_brew_formulae "${dry_run}" "${skip_formulae}" "${file}" "${root}" "${brew_formulae[@]}"
+  apply_record_step "${dry_run}" "apply:brew-casks" apply_brew_casks "${dry_run}" "${skip_casks}" "${file}" "${root}" "${brew_casks[@]}"
+
+  # ==========
+  # Node：preferred_manager + pnpm（复用现有脚本）
+  # ==========
+  apply_record_step "${dry_run}" "apply:node" apply_node_and_pnpm "${dry_run}" "${skip_node}" "${node_pref}" "${root}"
+
+  # ==========
+  # VS Code extensions：recommended 默认安装；optional 需提示（dry-run 不提示）
+  # ==========
+  apply_record_step "${dry_run}" "apply:vscode" apply_vscode_extensions "${dry_run}" "${skip_vscode}" "${root}" "${vscode_reco[@]}" "--__SEP__--" "${vscode_opt[@]}"
+
+  # ==========
+  # Applications：生成手动清单（始终生成文件；dry-run 仅输出计划）
+  # ==========
+  apply_record_step "${dry_run}" "apply:manual" apply_manual_applications "${dry_run}" "${apps_enabled}" "${ts}" "${root}" "${apps_items[@]}"
+
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run 结束：以上为预演输出（未改动系统/未写 state）"
+  else
+    log "INFO" "apply-config 完成。状态已写入：${MFDS_STATE_FILE}"
+    log "INFO" "本次日志文件：${MFDS_CURRENT_LOG}"
+  fi
+}
+
+config_schema_version() {
+  local file="$1"
+  awk -F: '
+    /"schema_version"[[:space:]]*:/ {
+      gsub(/[^0-9]/, "", $2);
+      print $2;
+      exit
+    }
+  ' "${file}" 2>/dev/null || true
+}
+
+config_read_string() {
+  # 从稳定 JSON 中读取某个字符串字段（取最后一次匹配，降低误匹配风险）
+  # 示例：config_read_string file preferred_manager
+  local file="$1"
+  local key="$2"
+  sed -nE "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*$/\\1/p" "${file}" | tail -n 1 || true
+}
+
+config_read_bool() {
+  # 读取 true|false
+  local file="$1"
+  local key="$2"
+  sed -nE "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*(true|false).*$/\\1/p" "${file}" | tail -n 1 || true
+}
+
+config_read_array() {
+  # 读取稳定 JSON 中的数组（每行一个元素），输出为：每行一个字符串元素
+  # 约束：仅支持 export-config 输出的数组格式（多行，元素为 "str"）
+  local file="$1"
+  local key="$2"
+  # 注意：macOS 默认 awk（BSD awk）不支持 match(..., ..., array) 的 gawk 扩展
+  # 因此这里只使用 POSIX awk 的 match(s, r) + RSTART/RLENGTH。
+  awk -v k="\"${key}\"" '
+    BEGIN { in_arr=0 }
+    {
+      if (in_arr==0 && $0 ~ k"[[:space:]]*:[[:space:]]*\\[") { in_arr=1; next }
+      if (in_arr==1) {
+        if ($0 ~ /]/) { exit }
+        if (match($0, /"[^"]+"/)) {
+          # 去掉两端双引号
+          print substr($0, RSTART+1, RLENGTH-2)
+        }
+      }
+    }
+  ' "${file}" 2>/dev/null || true
+}
+
+apply_record_step() {
+  # apply_record_step dry_run module_id fn args...
+  local dry_run="$1"; shift
+  local module_id="$1"; shift
+  local fn="$1"; shift
+
+  if [[ "${dry_run}" == "true" ]]; then
+    # dry-run 不写 state，也不要求步骤成功（但我们仍尽量执行只读对比/输出）
+    "${fn}" "$@" || true
+    return 0
+  fi
+
+  local ts rc
+  ts="$(date -u +%FT%TZ)"
+
+  set +e
+  "${fn}" "$@"
+  rc=$?
+  set -e
+
+  if [[ "${rc}" -eq 0 ]]; then
+    state_runtime_set_module_status "${module_id}" "ok" "${ts}"
+    state_write_file
+    return 0
+  fi
+
+  state_runtime_set_module_status "${module_id}" "failed" "${ts}" "${fn} failed (exit=${rc})"
+  state_write_file
+  die "apply-config 步骤失败：${module_id}（exit=${rc}，详情见日志：${MFDS_CURRENT_LOG}）"
+}
+
+apply_brew_taps() {
+  # 参数：dry_run skip_formulae skip_casks file root taps...
+  # 说明：此函数仅处理 taps；skip_* 预留（便于统一签名）
+  local dry_run="$1"; shift
+  local _skip_formulae="$1"; shift
+  local _skip_casks="$1"; shift
+  local _file="$1"; shift
+  local _root="$1"; shift
+
+  local taps=("$@")
+  if [[ "${#taps[@]}" -eq 0 ]]; then
+    log "INFO" "brew taps：配置为空，跳过"
+    return 0
+  fi
+
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run：将添加 brew taps（如不存在）："
+    printf '  - %s\n' "${taps[@]}" >&2
+    return 0
+  fi
+
+  local existing
+  existing="$(brew tap 2>/dev/null || true)"
+
+  local t any_failed="false"
+  for t in "${taps[@]}"; do
+    [[ -z "${t}" ]] && continue
+    if printf '%s\n' "${existing}" | grep -qxF "${t}"; then
+      log "INFO" "✓ tap 已存在：${t}"
+    else
+      log "INFO" "→ 添加 tap：brew tap ${t}"
+      if ! brew tap "${t}"; then
+        log "ERROR" "tap 添加失败：${t}"
+        any_failed="true"
+      fi
+    fi
+  done
+
+  [[ "${any_failed}" != "true" ]]
+}
+
+apply_brew_formulae() {
+  # 参数：dry_run skip_formulae file root formulae...
+  local dry_run="$1"; shift
+  local skip_formulae="$1"; shift
+  local _file="$1"; shift
+  local _root="$1"; shift
+
+  local formulae=("$@")
+  if [[ "${skip_formulae}" == "true" ]]; then
+    log "INFO" "已跳过 brew formulae 安装（--skip-formulae）"
+    return 0
+  fi
+  if [[ "${#formulae[@]}" -eq 0 ]]; then
+    log "INFO" "brew formulae：配置为空，跳过"
+    return 0
+  fi
+
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run：将安装 brew formulae（如未安装）："
+    printf '  - %s\n' "${formulae[@]}" >&2
+    return 0
+  fi
+
+  local f any_failed="false"
+  for f in "${formulae[@]}"; do
+    [[ -z "${f}" ]] && continue
+    if brew list --formula "${f}" >/dev/null 2>&1; then
+      log "INFO" "✓ brew ${f} 已安装"
+    else
+      log "INFO" "→ 安装 formula：brew install ${f}"
+      if ! brew install "${f}"; then
+        log "ERROR" "formula 安装失败：${f}"
+        any_failed="true"
+      fi
+    fi
+  done
+
+  [[ "${any_failed}" != "true" ]]
+}
+
+apply_brew_casks() {
+  # 参数：dry_run skip_casks file root casks...
+  local dry_run="$1"; shift
+  local skip_casks="$1"; shift
+  local _file="$1"; shift
+  local _root="$1"; shift
+
+  local casks=("$@")
+  if [[ "${skip_casks}" == "true" ]]; then
+    log "INFO" "已跳过 brew casks 安装（--skip-casks）"
+    return 0
+  fi
+  if [[ "${#casks[@]}" -eq 0 ]]; then
+    log "INFO" "brew casks：配置为空，跳过"
+    return 0
+  fi
+
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run：将安装 brew casks（如未安装）："
+    printf '  - %s\n' "${casks[@]}" >&2
+    return 0
+  fi
+
+  local c any_failed="false"
+  for c in "${casks[@]}"; do
+    [[ -z "${c}" ]] && continue
+    if brew list --cask "${c}" >/dev/null 2>&1; then
+      log "INFO" "✓ cask ${c} 已安装"
+    else
+      log "INFO" "→ 安装 cask：brew install --cask ${c}"
+      if ! brew install --cask "${c}"; then
+        log "ERROR" "cask 安装失败：${c}"
+        any_failed="true"
+      fi
+    fi
+  done
+
+  [[ "${any_failed}" != "true" ]]
+}
+
+apply_node_and_pnpm() {
+  # 参数：dry_run skip_node preferred_manager root
+  local dry_run="$1"; shift
+  local skip_node="$1"; shift
+  local preferred="$1"; shift
+  local root="$1"; shift
+
+  if [[ "${skip_node}" == "true" ]]; then
+    log "INFO" "已跳过 Node/pnpm 配置（--skip-node）"
+    return 0
+  fi
+
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run：将配置 Node 版本管理器（${preferred}）并执行 pnpm.sh"
+    return 0
+  fi
+
+  case "${preferred}" in
+    fnm)
+      ensure_brew_formula "fnm"
+      bash "${root}/modules/scripts/node_fnm.sh"
+      ;;
+    nvm)
+      ensure_brew_formula "nvm"
+      bash "${root}/modules/scripts/node_nvm.sh"
+      ;;
+    *)
+      log "WARN" "node.preferred_manager 未识别：${preferred}；将跳过版本管理器初始化，但仍尝试执行 pnpm.sh"
+      ;;
+  esac
+
+  bash "${root}/modules/scripts/pnpm.sh"
+}
+
+apply_vscode_extensions() {
+  # 参数：dry_run skip_vscode root <reco...> --__SEP__-- <opt...>
+  local dry_run="$1"; shift
+  local skip_vscode="$1"; shift
+  local root="$1"; shift
+
+  if [[ "${skip_vscode}" == "true" ]]; then
+    log "INFO" "已跳过 VS Code 扩展安装（--skip-vscode-extensions）"
+    return 0
+  fi
+
+  local installer="${root}/modules/scripts/vscode_extensions.sh"
+  if [[ ! -f "${installer}" ]]; then
+    log "WARN" "未找到扩展安装脚本：${installer}"
+    return 0
+  fi
+
+  local reco=()
+  local opt=()
+  local sep_seen="false"
+  local x
+  for x in "$@"; do
+    if [[ "${x}" == "--__SEP__--" ]]; then
+      sep_seen="true"
+      continue
+    fi
+    if [[ "${sep_seen}" == "false" ]]; then
+      reco+=("${x}")
+    else
+      opt+=("${x}")
+    fi
+  done
+
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run：将安装 VS Code 推荐扩展（默认）：${#reco[@]} 个"
+    if [[ "${#reco[@]}" -gt 0 ]]; then printf '  - %s\n' "${reco[@]}" >&2; fi
+    log "INFO" "dry-run：可选扩展需要确认后安装：${#opt[@]} 个"
+    if [[ "${#opt[@]}" -gt 0 ]]; then printf '  - %s\n' "${opt[@]}" >&2; fi
+    return 0
+  fi
+
+  local tmp_reco tmp_opt
+  tmp_reco="$(mktemp "/tmp/mfds-vscode-recommended.XXXXXX")"
+  tmp_opt="$(mktemp "/tmp/mfds-vscode-optional.XXXXXX")"
+  # shellcheck disable=SC2064
+  trap "rm -f \"${tmp_reco}\" \"${tmp_opt}\"" RETURN
+
+  printf '%s\n' "${reco[@]}" > "${tmp_reco}"
+  if [[ "${#reco[@]}" -gt 0 ]]; then
+    log "INFO" "开始安装 VS Code 推荐扩展（${#reco[@]}）"
+    bash "${installer}" "${tmp_reco}" || log "WARN" "推荐扩展安装未完成（可能未启用 code 命令）"
+  else
+    log "INFO" "VS Code 推荐扩展为空，跳过"
+  fi
+
+  if [[ "${#opt[@]}" -gt 0 ]]; then
+    local yn
+    yn="$(prompt "是否安装「可选」VS Code 扩展（可能包含 AI/主题/特定业务）？(y/N)" "N")"
+    case "${yn}" in
+      y|Y|yes|YES)
+        printf '%s\n' "${opt[@]}" > "${tmp_opt}"
+        log "INFO" "开始安装 VS Code 可选扩展（${#opt[@]}）"
+        bash "${installer}" "${tmp_opt}" || log "WARN" "可选扩展安装未完成（可能未启用 code 命令）"
+        ;;
+      *) log "INFO" "已跳过可选扩展安装" ;;
+    esac
+  fi
+
+  return 0
+}
+
+apply_manual_applications() {
+  # 参数：dry_run apps_enabled ts root apps...
+  local dry_run="$1"; shift
+  local apps_enabled="$1"; shift
+  local ts="$1"; shift
+  local root="$1"; shift
+  local apps=("$@")
+
+  local out="${root}/mfds-manual-${ts}.md"
+
+  if [[ "${apps_enabled}" != "true" ]]; then
+    cat > "${out}" <<EOF
+# mfds 手动清单（Applications）
+
+说明：配置文件中 applications.enabled=false，本次不做 /Applications 对比。
+EOF
+    log "INFO" "已生成手动清单：${out}"
+    return 0
+  fi
+
+  local current_lines=""
+  if is_darwin; then
+    local dir entry
+    for dir in "/Applications" "/Applications/Utilities"; do
+      [[ -d "${dir}" ]] || continue
+      while IFS= read -r entry || [[ -n "${entry}" ]]; do
+        entry="$(trim_ws "${entry}")"
+        [[ -z "${entry}" ]] && continue
+        case "${entry}" in
+          *.app) current_lines+="${entry}"$'\n' ;;
+          *) ;;
+        esac
+      done < <(ls -1 "${dir}" 2>/dev/null || true)
+    done
+    current_lines="$(printf '%s' "${current_lines}" | sed '/^$/d' | LC_ALL=C sort -u || true)"
+  else
+    current_lines=""
+  fi
+
+  local missing=()
+  local a
+  for a in "${apps[@]}"; do
+    [[ -z "${a}" ]] && continue
+    if printf '%s\n' "${current_lines}" | grep -qxF "${a}"; then
+      :
+    else
+      missing+=("${a}")
+    fi
+  done
+
+  {
+    printf '# mfds 手动清单（Applications）\n\n'
+    printf -- '- 生成时间：%s\n' "$(date -u +%FT%TZ)"
+    printf -- '- 说明：mfds 无法保证 GUI App 都能自动复刻（尤其是非 cask/mas 安装的应用），此文件用于提示你需要手动补齐哪些应用。\n\n'
+
+    if [[ "${dry_run}" == "true" ]]; then
+      printf '> 本次为 dry-run：以下为“计划对比结果”（未对系统做任何修改）。\n\n'
+    fi
+
+    if ! is_darwin; then
+      printf '> 当前非 macOS 环境，无法读取 /Applications；已按“目标清单”全部列为待手动确认。\n\n'
+    fi
+
+    printf '## 缺失（配置中存在，但本机 /Applications 未找到）\n\n'
+    if [[ "${#missing[@]}" -eq 0 ]]; then
+      printf -- '- （未发现缺失项）\n'
+    else
+      local i
+      for ((i=0; i<${#missing[@]}; i++)); do
+        printf -- '- [ ] %s\n' "${missing[$i]}"
+      done
+    fi
+
+    printf '\n## 备注\n\n'
+    printf -- '- 若某个 App 实际已安装但不在 /Applications（例如在用户目录或企业管理目录），请按你的实际情况勾选即可。\n'
+    printf -- '- 若你希望尽量自动化，可优先用 `brew search <name>` 查是否有 cask；或在 App Store/企业软件中心中安装。\n'
+  } > "${out}"
+
+  log "INFO" "已生成手动清单：${out}"
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run：手动清单预览（缺失 ${#missing[@]} 项）："
+    if [[ "${#missing[@]}" -gt 0 ]]; then
+      printf '  - %s\n' "${missing[@]}" >&2
+    fi
+  fi
+  return 0
+}
+
+cmd_doctor() {
+  echo "mfds doctor"
+
+  if ensure_cmd xcode-select; then
+    if xcode-select -p >/dev/null 2>&1; then
+      echo "✓ Xcode Command Line Tools 已安装：$(xcode-select -p)"
+    else
+      echo "✗ Xcode Command Line Tools 未安装（可运行：xcode-select --install）"
+    fi
+  else
+    echo "✗ xcode-select 不存在（如果你在 macOS 上，这通常表示未安装 Xcode Command Line Tools）"
+  fi
+
+  if ensure_cmd brew; then
+    echo "✓ Homebrew 已安装：$(command -v brew)"
+  else
+    echo "✗ Homebrew 未安装"
+  fi
+}
+
+cmd_install() {
+  # install 会读写 ~/.mfds/state.json（用于 resume 与可观测性）
+  ensure_state_file
+
+  local dry_run="false"
+  local arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --dry-run) dry_run="true" ;;
+    esac
+  done
+
+  local choice
+  local profile="unknown"
+  local node_manager="none"
+  local selected_modules=()
+
+  cat <<EOF
+mfds install（交互式）
+
+请选择安装方式：
+  1) full   全量（frontend-full）
+  2) min    精简（frontend-min）
+  3) custom 自定义模块
+  4) resume 继续上次安装（重试失败模块）
+  5) dry-run 预演（不修改系统）
+  0) 退出
+EOF
+
+  choice="$(prompt "请输入选项编号：" "0")"
+  case "${choice}" in
+    0) log "INFO" "已退出安装"; return 0 ;;
+    1) profile="full" ;;
+    2) profile="min" ;;
+    3) profile="custom" ;;
+    4) cmd_resume; return $? ;;
+    5) dry_run="true"; profile="custom" ;;
+    *) die "无效选项：${choice}" ;;
+  esac
+
+  # 选择模块列表
+  if [[ "${profile}" == "full" ]]; then
+    while IFS= read -r _line; do selected_modules+=("${_line}"); done <<< "$(profile_full)"
+  elif [[ "${profile}" == "min" ]]; then
+    while IFS= read -r _line; do selected_modules+=("${_line}"); done <<< "$(profile_min)"
+  else
+    log "INFO" "自定义模块选择："
+    local all_ids=()
+    while IFS= read -r _line; do all_ids+=("${_line}"); done <<< "$(modules_all)"
+
+    local i
+    for ((i=0; i<${#all_ids[@]}; i++)); do
+      local idx=$((i+1))
+      local id="${all_ids[$i]}"
+      local mark=" "
+      case "${id}" in
+        base|terminal|ide|frontend-runtime|debugging) mark="*" ;;
+      esac
+      printf "  %d) [%s] %s (%s)\n" "${idx}" "${mark}" "${id}" "$(module_title "${id}")"
+    done
+    echo "说明：[*] 为默认模块；输入为空表示使用默认模块。"
+
+    local input
+    input="$(prompt "请输入模块序号（例如：1 3 5 / all / 回车=默认 / 0=退出）：" "")"
+    if [[ "${input}" == "0" ]]; then
+      log "INFO" "已退出安装"
+      return 0
+    fi
+    if [[ -z "${input}" ]]; then
+      while IFS= read -r _line; do selected_modules+=("${_line}"); done <<< "$(modules_default)"
+    elif [[ "${input}" == "all" ]]; then
+      selected_modules=("${all_ids[@]}")
+    else
+      local n
+      for n in ${input}; do
+        if [[ ! "${n}" =~ ^[0-9]+$ ]]; then
+          die "输入包含非数字：${n}"
+        fi
+        if (( n < 1 || n > ${#all_ids[@]} )); then
+          die "模块序号超出范围：${n}"
+        fi
+        selected_modules+=("${all_ids[$((n-1))]}")
+      done
+    fi
+  fi
+
+  log "INFO" "将安装以下模块：${selected_modules[*]}"
+
+  # 先写入一次 state（记录 last_profile/last_modules；逐模块结果由循环逐步写入）
+  # - dry-run 也会写入 state（模块标记为 skipped），便于审计/可观测性
+  state_runtime_set_run "${profile}" "${selected_modules[@]}"
+  state_write_file
+
+  # dry-run：只做预演，不触发任何安装/配置写入（允许写日志/state）
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run 模式：不会安装任何软件、不会修改 ~/.zshrc（但会写入 ~/.mfds/state.json，模块标记为 skipped）"
+  else
+    # 真正执行安装前，再检查系统（允许在非 macOS 下直接退出，不影响冒烟测试）
+    if ! is_darwin; then
+      die "install 仅支持 macOS（Darwin）。当前系统：$(uname -s)"
+    fi
+    bootstrap_macos
+  fi
+
+  # 逐模块执行 brew bundle
+  local root
+  root="$(repo_root)"
+  local m
+  for m in "${selected_modules[@]}"; do
+    if [[ "${dry_run}" == "true" ]]; then
+      mfds_dry_run_module "${m}" "${root}"
+      state_runtime_set_module_status "${m}" "skipped" "$(date -u +%FT%TZ)"
+      state_write_file
+    else
+      if brew_bundle_module "${m}" "${root}"; then
+        state_runtime_set_module_status "${m}" "ok" "$(date -u +%FT%TZ)"
+        state_write_file
+      else
+        state_runtime_set_module_status "${m}" "failed" "$(date -u +%FT%TZ)" "brew bundle failed"
+        state_write_file
+        die "模块安装失败：${m}（详情见日志：${MFDS_CURRENT_LOG}）"
+      fi
+    fi
+  done
+
+  # IDE 扩展：在 IDE 模块完成后安装扩展（不影响其它模块）
+  if [[ "${dry_run}" != "true" ]]; then
+    install_vscode_extensions_if_needed "${root}"
+  fi
+
+  # Node / pnpm：仅在安装 frontend-runtime 时启用交互
+  if contains_module "frontend-runtime" "${selected_modules[@]}"; then
+    cat <<EOF
+
+检测到你选择了 frontend-runtime（Node.js 与包管理）
+请选择 Node 版本管理方案：
+  1) fnm（默认推荐）
+  2) nvm（可选）
+  0) 跳过
+EOF
+    local nchoice
+    nchoice="$(prompt "请输入选项编号：" "1")"
+    case "${nchoice}" in
+      0) node_manager="skip" ;;
+      1) node_manager="fnm" ;;
+      2) node_manager="nvm" ;;
+      *) die "无效选项：${nchoice}" ;;
+    esac
+
+    if [[ "${dry_run}" == "true" ]]; then
+      case "${node_manager}" in
+        fnm) echo "→ brew fnm（将安装，用于 Node 版本管理）" ;;
+        nvm) echo "→ brew nvm（将安装，用于 Node 版本管理）" ;;
+        *) echo "（已选择跳过 Node/pnpm 配置）" ;;
+      esac
+    else
+      if [[ "${node_manager}" == "fnm" ]]; then
+        ensure_brew_formula "fnm"
+        bash "${root}/modules/scripts/node_fnm.sh"
+        bash "${root}/modules/scripts/pnpm.sh"
+      elif [[ "${node_manager}" == "nvm" ]]; then
+        ensure_brew_formula "nvm"
+        bash "${root}/modules/scripts/node_nvm.sh"
+        bash "${root}/modules/scripts/pnpm.sh"
+      else
+        log "INFO" "已跳过 Node/pnpm 配置"
+      fi
+    fi
+  fi
+
+  if [[ "${dry_run}" == "true" ]]; then
+    log "INFO" "dry-run 结束：以上为预演输出（未改动系统）"
+    log "INFO" "状态已写入：${MFDS_STATE_FILE}（本次所有模块均为 skipped）"
+    log "INFO" "本次日志文件：${MFDS_CURRENT_LOG}"
+  else
+    log "INFO" "安装流程结束。状态已写入：${MFDS_STATE_FILE}"
+    log "INFO" "本次日志文件：${MFDS_CURRENT_LOG}"
+  fi
+}
+
+mfds_preview_brewfile() {
+  # 从 Brewfile 里粗略提取将要安装的 brew/cask（仅用于无 brew 时的 dry-run 展示）
+  local brewfile="$1"
+  if [[ ! -f "${brewfile}" ]]; then
+    return 0
+  fi
+  # 提取形如：brew "xxx" / cask "yyy"
+  # shellcheck disable=SC2016
+  sed -nE 's/^(brew|cask) "([^"]+)".*$/\1 \2/p' "${brewfile}" || true
+}
+
+mfds_dry_run_module() {
+  local module_id="$1"
+  local root="$2"
+  local brewfile="${root}/modules/brewfiles/${module_id}.Brewfile"
+
+  if [[ ! -f "${brewfile}" ]]; then
+    log "ERROR" "未找到 Brewfile：${brewfile}"
+    return 0
+  fi
+
+  log "INFO" "dry-run：模块 ${module_id}（$(module_title "${module_id}")）"
+
+  if [[ "${module_id}" == "frontend-runtime" ]]; then
+    echo "提示：fnm 为可选项，只有在后续交互中选择 fnm 时才会额外安装（本模块 Brewfile 默认仅包含 nvm）。"
+  fi
+
+  # 说明：
+  # Homebrew Bundle 没有官方的 --dry-run 参数，因此这里采用“解析 Brewfile + 对比已安装清单”的方式预演：
+  # - 能准确告诉你“会安装哪些 brew/cask/tap”
+  # - 但无法完全模拟 brew bundle install 的升级行为（upgrade/cleanup 等）
+
+  local items
+  items="$(mfds_preview_brewfile "${brewfile}")"
+  if [[ -z "${items}" ]]; then
+    echo "（Brewfile 无可解析条目）"
+    return 0
+  fi
+
+  if ! ensure_cmd brew; then
+    log "WARN" "未检测到 brew：仅展示 Brewfile 解析结果（不判断是否已安装）"
+    printf '%s\n' "${items}"
+    return 0
+  fi
+
+  # 读取已安装清单（尽量静默失败）
+  local installed_formulae installed_casks installed_taps
+  installed_formulae="$(brew list --formula 2>/dev/null || true)"
+  installed_casks="$(brew list --cask 2>/dev/null || true)"
+  installed_taps="$(brew tap 2>/dev/null || true)"
+
+  local line kind name
+  while IFS= read -r line; do
+    kind="$(printf '%s' "${line}" | awk '{print $1}')"
+    name="$(printf '%s' "${line}" | awk '{print $2}')"
+    [[ -z "${kind}" || -z "${name}" ]] && continue
+
+    case "${kind}" in
+      brew)
+        if printf '%s\n' "${installed_formulae}" | grep -qxF "${name}"; then
+          printf '✓ brew %s（已安装）\n' "${name}"
+        else
+          printf '→ brew %s（将安装）\n' "${name}"
+        fi
+        ;;
+      cask)
+        if printf '%s\n' "${installed_casks}" | grep -qxF "${name}"; then
+          printf '✓ cask %s（已安装）\n' "${name}"
+        else
+          printf '→ cask %s（将安装）\n' "${name}"
+        fi
+        ;;
+      tap)
+        if printf '%s\n' "${installed_taps}" | grep -qxF "${name}"; then
+          printf '✓ tap %s（已存在）\n' "${name}"
+        else
+          printf '→ tap %s（将添加）\n' "${name}"
+        fi
+        ;;
+      *)
+        printf '%s\n' "${line}"
+        ;;
+    esac
+  done <<< "${items}"
+}
+
+cmd_audit() {
+  local repo_root
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+  if [[ ! -f "${repo_root}/audit/audit.sh" ]]; then
+    die "未找到 audit/audit.sh"
+  fi
+
+  bash "${repo_root}/audit/audit.sh" "$@"
+}
+
+cmd_resume() {
+  # 语义：读取 ~/.mfds/state.json，找到 status==failed 的模块，逐个重试
+  # 规则：
+  # - 不使用 jq（用 awk/sed 扫描稳定 JSON）
+  # - 逐模块重试，失败不中断；但最终若仍有失败则返回非 0
+  ensure_state_file
+
+  # 先基于文件扫描失败模块（满足“无需 jq”约束）
+  local failed_modules=()
+  local m
+  while IFS= read -r m; do
+    [[ -z "${m}" ]] && continue
+    failed_modules+=("${m}")
+  done <<< "$(state_list_failed_modules || true)"
+
+  if [[ "${#failed_modules[@]}" -eq 0 ]]; then
+    log "INFO" "resume：未发现失败模块（state.json 中无 status==failed），无需重试"
+    return 0
+  fi
+
+  log "INFO" "resume：将重试失败模块：${failed_modules[*]}"
+
+  # resume 需要真实执行 brew bundle（与 install 一致：仅支持 macOS）
+  if ! is_darwin; then
+    die "resume 仅支持 macOS（Darwin）。当前系统：$(uname -s)"
+  fi
+  bootstrap_macos
+
+  # 加载当前 state 到运行时数组，避免重写 state 时丢失其它模块状态
+  state_runtime_load_from_file
+
+  local root
+  root="$(repo_root)"
+
+  local any_failed="false"
+  for m in "${failed_modules[@]}"; do
+    log "INFO" "resume：开始重试模块：${m}（$(module_title "${m}")）"
+
+    # 注意：set -e 下必须用 if 包裹，才能“失败继续”
+    if brew_bundle_module "${m}" "${root}"; then
+      state_runtime_set_module_status "${m}" "ok" "$(date -u +%FT%TZ)"
+      state_write_file
+      log "INFO" "resume：模块成功：${m}"
+    else
+      any_failed="true"
+      state_runtime_set_module_status "${m}" "failed" "$(date -u +%FT%TZ)" "brew bundle failed"
+      state_write_file
+      log "ERROR" "resume：模块仍失败：${m}（详情见日志：${MFDS_CURRENT_LOG}）"
+    fi
+  done
+
+  if [[ "${any_failed}" == "true" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+#
+# self-test：只读/无副作用验收（用于 CI/本地冒烟）
+# - 逐步运行：help / doctor / audit / 默认模块 dry-run（非交互）
+# - 每步输出 PASS/FAIL
+# - 全部通过则 exit 0；否则 exit 1，并提示查看日志
+#
+# 注意：
+# - self-test 不会写 ~/.zshrc
+# - self-test 不会执行 brew bundle install（仅做解析/对比的 dry-run）
+# - 为避免“只跑一下也生成 state”的副作用，self-test 不会创建/修改 ~/.mfds/state.json
+#
+selftest_latest_audit_dir() {
+  local root="$1"
+  # 返回最新的 audit-output/<timestamp> 目录（若不存在则返回空）
+  # shellcheck disable=SC2012
+  ls -1dt "${root}/audit-output"/*/ 2>/dev/null | sed -n '1p' | sed -E 's:/*$::' || true
+}
+
+selftest_run_step() {
+  # selftest_run_step "Step 名称" cmd ...
+  local title="$1"; shift
+
+  # 让 step 的输出也进入日志，便于定位问题
+  printf '\n==== self-test STEP: %s ====\n' "${title}" | tee -a "${MFDS_CURRENT_LOG}" >/dev/null
+
+  set +e
+  "$@" 2>&1 | tee -a "${MFDS_CURRENT_LOG}"
+  local rc="${PIPESTATUS[0]}"
+  set -e
+
+  if [[ "${rc}" -eq 0 ]]; then
+    printf '[PASS] %s\n' "${title}" | tee -a "${MFDS_CURRENT_LOG}"
+    return 0
+  fi
+  printf '[FAIL] %s（exit=%s）\n' "${title}" "${rc}" | tee -a "${MFDS_CURRENT_LOG}"
+  return "${rc}"
+}
+
+selftest_dry_run_default_modules() {
+  local root="$1"
+  local m
+
+  echo "dry-run：默认模块（非交互、不修改系统）"
+  echo "模块列表："
+  modules_default | sed 's/^/  - /'
+
+  while IFS= read -r m; do
+    [[ -z "${m}" ]] && continue
+    local brewfile="${root}/modules/brewfiles/${m}.Brewfile"
+    if [[ ! -f "${brewfile}" ]]; then
+      echo "✗ 缺少 Brewfile：${brewfile}"
+      return 1
+    fi
+    mfds_dry_run_module "${m}" "${root}"
+  done <<< "$(modules_default)"
+
+  return 0
+}
+
+cmd_self_test() {
+  echo "mfds self-test"
+  echo "提示：self-test 只读/无副作用，不会执行安装，也不会修改 ~/.zshrc"
+
+  local root
+  root="$(repo_root)"
+
+  local all_ok="true"
+  local audit_dir=""
+
+  if ! selftest_run_step "mfds help" cmd_help; then all_ok="false"; fi
+  if ! selftest_run_step "mfds doctor" cmd_doctor; then all_ok="false"; fi
+
+  # audit 会输出到仓库内 audit-output/<timestamp>/（只读导出）
+  if selftest_run_step "mfds audit" cmd_audit; then
+    audit_dir="$(selftest_latest_audit_dir "${root}")"
+  else
+    all_ok="false"
+    audit_dir="$(selftest_latest_audit_dir "${root}")"
+  fi
+
+  if ! selftest_run_step "默认模块 dry-run（非交互）" selftest_dry_run_default_modules "${root}"; then
+    all_ok="false"
+  fi
+
+  echo
+  if [[ "${all_ok}" == "true" ]]; then
+    echo "self-test PASS：核心流程可用（如需更谨慎，可先运行 ./bin/mfds install --dry-run 再 install）"
+    echo "日志：${MFDS_CURRENT_LOG}"
+    if [[ -n "${audit_dir}" ]]; then
+      echo "审计输出：${audit_dir}"
+    fi
+    return 0
+  fi
+
+  echo "self-test FAIL：请查看日志：${MFDS_CURRENT_LOG}"
+  if [[ -n "${audit_dir}" ]]; then
+    echo "审计输出（如有生成）：${audit_dir}"
+  fi
+  return 1
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+
+  # 每次运行生成独立日志文件
+  MFDS_CURRENT_LOG="${MFDS_LOG_DIR}/$(date +%Y%m%d-%H%M%S).log"
+  touch "${MFDS_CURRENT_LOG}" || true
+
+  case "${cmd}" in
+    help|-h|--help) cmd_help "$@" ;;
+    doctor) cmd_doctor "$@" ;;
+    install) cmd_install "$@" ;;
+    resume) cmd_resume "$@" ;;
+    audit) cmd_audit "$@" ;;
+    export-config) cmd_export_config "$@" ;;
+    clean-config) cmd_clean_config "$@" ;;
+    apply-config) cmd_apply_config "$@" ;;
+    self-test|selftest) cmd_self_test "$@" ;;
+    *) usage; die "未知命令：${cmd}" ;;
+  esac
+}
+
+main "$@"
