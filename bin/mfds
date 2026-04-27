@@ -550,7 +550,7 @@ mfds ${MFDS_VERSION}
   mfds doctor         检查基础依赖（xcode/brew 等）
   mfds self-test      运行只读自检（help/doctor/audit/默认模块 dry-run）
   mfds export-config  导出单文件迁移配置（JSON）
-  mfds clean-config   生成净化建议报告 + proposed 配置（Task 2：暂不生成 cleaned.json）
+  mfds clean-config   生成净化建议报告 + proposed 配置，并可选生成 cleaned.json（Task 3）
   mfds apply-config   导入配置并复刻环境（支持 --dry-run）
   mfds help           显示帮助
 
@@ -565,7 +565,7 @@ apply-config 参数：
 clean-config 参数：
   --file <path>               （必填）输入 raw 配置 JSON（schema_version=1）
   --out <base>                输出基名（默认：与输入同目录同基名）
-  --yes                       （当前版本忽略；cleaned.json 将在后续步骤生成）
+  --yes                       跳过确认，直接生成 <base>.cleaned.json
   --formulae-mode leaves|keep formulae 净化策略（默认 leaves）
 EOF
 }
@@ -574,10 +574,12 @@ cmd_help() { usage; }
 
 cmd_clean_config() {
   # 对 export-config 生成的 raw JSON 做分析，输出“可解释的净化建议报告”
-  # Task 2：
+  # Task 3：
   # - 生成 <base>.clean-report.md
   # - 生成 <base>.clean-proposed.json（稳定 JSON）
-  # - 不生成 cleaned.json（--yes 也会被忽略）
+  # - 可选生成 <base>.cleaned.json：
+  #   - 传入 --yes：不提示，直接生成
+  #   - 未传入 --yes：提示确认，用户选择 y 才生成
   #
   # 净化规则（通用）：
   # - brew casks：移除 docker-desktop；若同时存在 qlvideo 与 quicklook-video，则保留 qlvideo（移除 quicklook-video）
@@ -621,6 +623,7 @@ cmd_clean_config() {
   esac
   local out_report="${base}.clean-report.md"
   local out_proposed="${base}.clean-proposed.json"
+  local out_cleaned="${base}.cleaned.json"
 
   # 尽量确保 brew 可用（即使用户未手动把 brew 加到 PATH）
   if is_darwin; then
@@ -813,17 +816,14 @@ cmd_clean_config() {
   local now_utc
   now_utc="$(date -u +%FT%TZ)"
   {
-    printf '# mfds clean-config 报告（Task 2）\n\n'
+    printf '# mfds clean-config 报告（Task 3）\n\n'
     printf -- '- 生成时间（UTC）：%s\n' "${now_utc}"
     printf -- '- 输入配置：`%s`\n' "${file}"
     printf -- '- 输出报告：`%s`\n' "${out_report}"
-    printf -- '- 输出 proposed 配置：`%s`\n\n' "${out_proposed}"
+    printf -- '- 输出 proposed 配置：`%s`\n' "${out_proposed}"
+    printf -- '- 输出 cleaned 配置：`%s`\n\n' "${out_cleaned}"
 
-    if [[ "${yes}" == "true" ]]; then
-      printf '> 注意：你传入了 `--yes`，但当前版本会忽略该参数；`cleaned.json` 将在下一步（后续 Task）生成。\n\n'
-    else
-      printf '> 注意：当前版本不会生成 `cleaned.json`；`cleaned.json` 将在下一步（后续 Task）生成。\n\n'
-    fi
+    printf '> 说明：`cleaned.json` 为可选输出；未传入 `--yes` 时会在命令末尾提示确认，选择 y 才会生成。\n\n'
 
     printf '## 变更摘要\n\n'
     printf '### brew casks\n\n'
@@ -865,10 +865,28 @@ cmd_clean_config() {
   # ==========
   log "INFO" "✓ 已生成 clean-config 报告：${out_report}"
   log "INFO" "✓ 已生成 proposed 配置：${out_proposed}"
+
+  # ==========
+  # 可选：生成 cleaned.json
+  # ==========
+  local gen_cleaned="false"
   if [[ "${yes}" == "true" ]]; then
-    log "INFO" "注意：--yes 当前版本会被忽略；cleaned.json 将在下一步生成"
+    gen_cleaned="true"
   else
-    log "INFO" "注意：当前版本不会生成 cleaned.json；cleaned.json 将在下一步生成"
+    local yn
+    yn="$(prompt "是否生成 cleaned.json? (y/N)" "N")"
+    case "${yn}" in
+      y|Y|yes|YES) gen_cleaned="true" ;;
+      *) gen_cleaned="false" ;;
+    esac
+  fi
+
+  if [[ "${gen_cleaned}" == "true" ]]; then
+    mkdir -p "$(dirname "${out_cleaned}")"
+    cp -f "${out_proposed}" "${out_cleaned}"
+    log "INFO" "✓ 已生成 cleaned 配置：${out_cleaned}"
+  else
+    log "INFO" "已跳过生成 cleaned.json"
   fi
 }
 
