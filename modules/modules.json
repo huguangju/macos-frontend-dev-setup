@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "profiles": {
+    "frontend-min": ["base", "terminal", "ide", "frontend-runtime", "debugging"],
+    "frontend-full": [
+      "base",
+      "terminal",
+      "ide",
+      "frontend-runtime",
+      "debugging",
+      "network-tools",
+      "containers",
+      "productivity"
+    ]
+  },
+  "modules": [
+    {
+      "id": "base",
+      "title": "基础与系统依赖",
+      "category": "基础",
+      "brewfile": "modules/brewfiles/base.Brewfile",
+      "default": true
+    },
+    {
+      "id": "terminal",
+      "title": "终端与 Shell 体验",
+      "category": "终端",
+      "brewfile": "modules/brewfiles/terminal.Brewfile",
+      "default": true
+    },
+    {
+      "id": "ide",
+      "title": "IDE / 编辑器 / AI 工具",
+      "category": "IDE",
+      "brewfile": "modules/brewfiles/ide.Brewfile",
+      "default": true
+    },
+    {
+      "id": "frontend-runtime",
+      "title": "Node.js 与包管理",
+      "category": "前端核心",
+      "brewfile": "modules/brewfiles/frontend-runtime.Brewfile",
+      "default": true
+    },
+    {
+      "id": "debugging",
+      "title": "浏览器与调试",
+      "category": "调试",
+      "brewfile": "modules/brewfiles/debugging.Brewfile",
+      "default": true
+    },
+    {
+      "id": "network-tools",
+      "title": "API / 抓包 / 网络调试",
+      "category": "网络",
+      "brewfile": "modules/brewfiles/network-tools.Brewfile",
+      "default": false
+    },
+    {
+      "id": "containers",
+      "title": "容器与本地服务",
+      "category": "容器",
+      "brewfile": "modules/brewfiles/containers.Brewfile",
+      "default": false
+    },
+    {
+      "id": "productivity",
+      "title": "效率工具",
+      "category": "效率",
+      "brewfile": "modules/brewfiles/productivity.Brewfile",
+      "default": false
+    }
+  ]
+}

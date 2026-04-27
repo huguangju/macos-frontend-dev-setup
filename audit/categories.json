@@ -1,0 +1,157 @@
+{
+  "_comment": "初始分类映射（当前 audit.sh 不强依赖解析此文件，可作为人工维护参考）。",
+  "categories": [
+    "IDE",
+    "终端",
+    "前端核心",
+    "调试",
+    "网络",
+    "容器",
+    "效率",
+    "未分类"
+  ],
+  "mapping": {
+    "IDE": {
+      "casks": [
+        "visual-studio-code",
+        "cursor",
+        "zed",
+        "sublime-text",
+        "webstorm",
+        "intellij-idea"
+      ],
+      "formulae": [
+        "neovim",
+        "vim"
+      ]
+    },
+    "终端": {
+      "casks": [
+        "iterm2",
+        "wezterm",
+        "kitty",
+        "alacritty"
+      ],
+      "formulae": [
+        "tmux",
+        "zsh",
+        "fish",
+        "starship",
+        "fzf",
+        "ripgrep",
+        "fd",
+        "bat",
+        "eza",
+        "direnv",
+        "jq",
+        "gh",
+        "shellcheck",
+        "cloc",
+        "tldr",
+        "tree",
+        "z.lua",
+        "wget",
+        "htop",
+        "httpie"
+      ]
+    },
+    "前端核心": {
+      "formulae": [
+        "node",
+        "fnm",
+        "nvm",
+        "volta",
+        "pnpm",
+        "yarn",
+        "bun",
+        "deno",
+        "watchman",
+        "esbuild"
+      ]
+    },
+    "调试": {
+      "casks": [
+        "google-chrome",
+        "firefox",
+        "microsoft-edge",
+        "safari-technology-preview",
+        "charles",
+        "proxyman"
+      ],
+      "formulae": [
+        "playwright"
+      ]
+    },
+    "网络": {
+      "casks": [
+        "apifox",
+        "switchhosts",
+        "postman",
+        "charles",
+        "proxyman"
+      ],
+      "formulae": [
+        "curl",
+        "httpie",
+        "grpcurl",
+        "mitmproxy",
+        "wireshark",
+        "nmap",
+        "openssl",
+        "dnsmasq"
+      ]
+    },
+    "容器": {
+      "casks": [
+        "docker",
+        "orbstack"
+      ],
+      "formulae": [
+        "docker-compose",
+        "colima",
+        "podman",
+        "kubernetes-cli",
+        "helm",
+        "k9s",
+        "kind",
+        "minikube"
+      ]
+    },
+    "效率": {
+      "casks": [
+        "raycast",
+        "alfred",
+        "rectangle",
+        "karabiner-elements",
+        "the-unarchiver",
+        "1password",
+        "notion",
+        "obsidian",
+        "slack",
+        "discord",
+        "telegram",
+        "zoom",
+        "figma",
+        "dash",
+        "qlcolorcode",
+        "qlmarkdown",
+        "quicklook-json",
+        "qlvideo",
+        "suspicious-package",
+        "skim",
+        "iina",
+        "localsend",
+        "wechat",
+        "wechatwork",
+        "dingtalk",
+        "feishu",
+        "tencent-meeting",
+        "qq",
+        "tencent-lemon",
+        "eudic",
+        "yuque",
+        "wpsoffice"
+      ]
+    }
+  }
+}

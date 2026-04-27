@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "generated_at": "2026-04-27T00:00:00Z",
+    "hostname": "example-mac",
+    "os": "Darwin example-mac 24.0.0 Darwin Kernel Version 24.0.0: ...",
+    "mfds_version": "0.1.0"
+  },
+  "brew": {
+    "taps": [
+      "homebrew/cask",
+      "homebrew/core"
+    ],
+    "formulae": [
+      "git",
+      "ripgrep"
+    ],
+    "casks": [
+      "google-chrome",
+      "visual-studio-code"
+    ]
+  },
+  "node": {
+    "preferred_manager": "fnm",
+    "allow_nvm": true,
+    "pnpm": { "enable_corepack": true }
+  },
+  "vscode": {
+    "extensions": {
+      "recommended": [
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode"
+      ],
+      "optional": [
+        "anthropic.claude-code",
+        "github.copilot-chat"
+      ]
+    }
+  },
+  "applications": {
+    "enabled": true,
+    "items": [
+      "Notion.app",
+      "WeChat.app"
+    ]
+  }
+}
+

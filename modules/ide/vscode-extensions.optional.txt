@@ -1,0 +1,16 @@
+# VS Code 扩展：可选（包含 AI / 主题 / 特定业务）
+
+# AI（默认不装：通常需要登录/订阅）
+anthropic.claude-code
+github.copilot-chat
+
+# 主题/外观（按个人喜好）
+akamud.vscode-theme-onedark
+
+# UnoCSS（仅当你项目在用）
+antfu.unocss
+
+# 小程序/特定业务（按需）
+overtrue.miniapp-helper
+qiu8310.minapp-vscode
+marvengong.vscode-tdesign

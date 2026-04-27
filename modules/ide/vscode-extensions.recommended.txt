@@ -1,0 +1,43 @@
+# VS Code 扩展：推荐必装（偏完整）
+# 说明：
+# - 一行一个扩展 ID（如 publisher.extension）
+# - 允许注释/空行
+# - AI 类扩展请放到 vscode-extensions.optional.txt
+
+aaron-bond.better-comments
+alefragnani.project-manager
+antfu.goto-alias
+antfu.iconify
+bradlc.vscode-tailwindcss
+christian-kohler.npm-intellisense
+christian-kohler.path-intellisense
+csstools.postcss
+dariofuzinato.vue-peek
+davidanson.vscode-markdownlint
+docker.docker
+donjayamanne.githistory
+eamodio.gitlens
+editorconfig.editorconfig
+esbenp.prettier-vscode
+figma.figma-vscode-extension
+formulahendry.auto-close-tag
+formulahendry.auto-rename-tag
+gera2ld.markmap-vscode
+gruntfuggly.todo-tree
+lokalise.i18n-ally
+mikestead.dotenv
+ms-azuretools.vscode-containers
+ms-azuretools.vscode-docker
+ms-ceintl.vscode-language-pack-zh-hans
+naumovs.color-highlight
+pkief.material-icon-theme
+redhat.vscode-yaml
+rvest.vs-code-prettier-eslint
+streetsidesoftware.code-spell-checker
+stylelint.vscode-stylelint
+vue.volar
+yoavbls.pretty-ts-errors
+yzhang.markdown-all-in-one
+
+# 前端必备补齐（你当前列表里未包含）
+dbaeumer.vscode-eslint
